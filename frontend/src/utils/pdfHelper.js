@@ -6,6 +6,7 @@
 
 import { getSectionInstructorName as resolveSectionTA } from './sectionHelper';
 import { getStudentLectureGroup as defaultGetStudentLectureGroup, resolveStudentSubSection } from './excelHelper';
+import { getSubjectWeekStatus } from './weekStatusHelper';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import DOMPurify from 'dompurify';
@@ -202,9 +203,11 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
         const stuSec = getStudentSubSection(student, sub.id);
         const wDate = getSubjectWeekDate(sub, w, stuSec, record);
         const isRecorded = record && record.status && normalizeStatus(record.status) !== 'unrecorded';
+        const specialStatus = getSubjectWeekStatus(sub, w, 'section');
         let dateHint = (wDate && isRecorded) ? `<div class="w-date" style="color:#2563eb;font-weight:bold;font-size:0.65rem;">${escapeHtml(formatDisplayDate(wDate))}</div>` : '';
+        let inlineStyle = '';
         
-        if (record) {
+        if (isRecorded) {
           const norm = normalizeStatus(record.status);
           if (norm === 'present') { statusText = 'حاضر ✓'; statusClass = 'present'; }
           else if (norm === 'absent') { statusText = 'غائب ✗'; statusClass = 'absent'; }
@@ -213,9 +216,13 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
             statusText = `عذر${record.excuse_reason ? '*' : ''}`; 
             statusClass = 'excused'; 
           }
+        } else if (specialStatus) {
+          statusText = `${specialStatus.icon} ${escapeHtml(specialStatus.label)}`;
+          statusClass = 'special-week';
+          inlineStyle = `style="background:${specialStatus.pdfBg};border-color:${specialStatus.pdfBorder};color:${specialStatus.pdfColor};"`;
         }
         sectionCells += `
-          <div class="week-cell ${statusClass}">
+          <div class="week-cell ${statusClass}" ${inlineStyle}>
             <div class="w-num">أسبوع ${w}</div>
             <div class="w-status">${statusText}</div>
             ${dateHint}
@@ -234,7 +241,10 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
           const wDate = getSubjectLectureDate(sub, w) || (record?.created_at ? record.created_at.split('T')[0] : '');
           let dateHint = wDate ? `<div class="w-date" style="color:#0d9488;font-weight:bold;font-size:0.65rem;">${escapeHtml(formatDisplayDate(wDate))}</div>` : '';
           
-          if (record) {
+          const isLecRecorded = record && record.status && normalizeStatus(record.status) !== 'unrecorded';
+          const lecSpecial = getSubjectWeekStatus(sub, w, 'lecture');
+          let lecInlineStyle = '';
+          if (isLecRecorded) {
             const norm = normalizeStatus(record.status);
             if (norm === 'present') { statusText = 'حاضر ✓'; statusClass = 'present'; }
             else if (norm === 'absent') { statusText = 'غائب ✗'; statusClass = 'absent'; }
@@ -243,9 +253,13 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
               statusText = `عذر${record.excuse_reason ? '*' : ''}`; 
               statusClass = 'excused'; 
             }
+          } else if (lecSpecial) {
+            statusText = `${lecSpecial.icon} ${escapeHtml(lecSpecial.label)}`;
+            statusClass = 'special-week';
+            lecInlineStyle = `style="background:${lecSpecial.pdfBg};border-color:${lecSpecial.pdfBorder};color:${lecSpecial.pdfColor};"`;
           }
           lectureCells += `
-            <div class="week-cell ${statusClass}">
+            <div class="week-cell ${statusClass}" ${lecInlineStyle}>
               <div class="w-num">محاضرة ${w}</div>
               <div class="w-status">${statusText}</div>
               ${dateHint}

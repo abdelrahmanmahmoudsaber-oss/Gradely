@@ -17,6 +17,7 @@ import {
   DEFAULT_MAX_SCORES
 } from '../utils/gradeConfigHelper';
 import { resolveStudentSubSection } from '../utils/excelHelper';
+import { getSubjectWeekStatus, hasAnySpecialWeeks } from '../utils/weekStatusHelper';
 
 const SUBJECT_COLORS = [
   { bg: 'rgba(79, 70, 229, 0.15)', border: 'var(--primary)', text: 'var(--primary-hover)', tag: '#6366f1' },
@@ -1330,6 +1331,9 @@ export default function StudentDashboard({ user, onLogout }) {
                     <span style={{color:'var(--danger)',fontWeight:'bold'}}>● غائب</span>
                     <span style={{color:'var(--warning)',fontWeight:'bold'}}>● تأخير</span>
                     <span style={{color:'#3b82f6',fontWeight:'bold'}}>● عذر</span>
+                    {hasAnySpecialWeeks(currentSubject, effectiveAttSubMode) && (
+                      <span style={{color:'#c4b5fd',fontWeight:'bold'}}>● ميدتيرم / إجازة</span>
+                    )}
                   </div>
                 </div>
 
@@ -1343,7 +1347,10 @@ export default function StudentDashboard({ user, onLogout }) {
                     let border = 'var(--border)';
 
                     const normStatus = record ? normalizeStatus(record.status) : 'unrecorded';
-                    if (record && normStatus !== 'unrecorded') {
+                    const hasRecordedAttendance = record && normStatus !== 'unrecorded';
+                    const specialStatus = getSubjectWeekStatus(currentSubject, w, effectiveAttSubMode);
+
+                    if (hasRecordedAttendance) {
                       if (normStatus === 'present') {
                         statusLabel = 'حاضر ✓';
                         statusColor = 'var(--success)';
@@ -1365,9 +1372,13 @@ export default function StudentDashboard({ user, onLogout }) {
                         bg = 'rgba(59, 130, 246, 0.1)';
                         border = '#3b82f6';
                       }
+                    } else if (specialStatus) {
+                      statusLabel = `${specialStatus.icon} ${specialStatus.label}`;
+                      statusColor = specialStatus.color;
+                      bg = specialStatus.bg;
+                      border = specialStatus.border;
                     }
 
-                    const hasRecordedAttendance = record && normStatus !== 'unrecorded';
                     const userPrimarySection = getStudentSubSection(user, currentSubject.id);
                     const explicitDate = effectiveAttSubMode === 'lecture'
                       ? getSubjectLectureDate(currentSubject, w)
@@ -1380,7 +1391,22 @@ export default function StudentDashboard({ user, onLogout }) {
                         <div style={{fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '2px'}}>
                           {effectiveAttSubMode === 'lecture' ? `محاضرة ${w}` : `أسبوع ${w}`}
                         </div>
-                        <div style={{fontWeight: 'bold', color: statusColor, fontSize: '0.85rem'}}>{statusLabel}</div>
+                        <div style={{fontWeight: 'bold', color: statusColor, fontSize: specialStatus && !hasRecordedAttendance ? '0.8rem' : '0.85rem'}}>{statusLabel}</div>
+                        {!hasRecordedAttendance && specialStatus && (
+                          <div style={{
+                            fontSize: '0.68rem',
+                            color: specialStatus.color,
+                            marginTop: '4px',
+                            background: 'rgba(15, 23, 42, 0.35)',
+                            padding: '1px 6px',
+                            borderRadius: '4px',
+                            display: 'inline-block',
+                            fontWeight: 600,
+                            opacity: 0.9
+                          }}>
+                            بدون رصد
+                          </div>
+                        )}
                         {effectiveAttSubMode === 'section' && isSecPartEnabled && currentGrades?.custom_grades && currentGrades.custom_grades['sec_score_w' + w] != null && (
                           <div style={{
                             fontSize: '0.74rem',

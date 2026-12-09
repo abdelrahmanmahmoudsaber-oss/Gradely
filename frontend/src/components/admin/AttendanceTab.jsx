@@ -12,6 +12,12 @@ import {
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { printWeekAttendancePDF } from '../../utils/pdfHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
+import {
+  WEEK_STATUS_PRESETS,
+  getSubjectWeekStatus,
+  buildUpdatedExcludedWithWeekStatus,
+  persistSubjectExcludedList
+} from '../../utils/weekStatusHelper';
 
 export const SEMESTER_START_DATE = '2026-10-03';
 
@@ -134,9 +140,18 @@ export default function AttendanceTab({ user }) {
   const [cloneManualExtra, setCloneManualExtra] = useState({}); // { [student_id]: 'absent'|'present'|'late' }
   const [cloneApplying, setCloneApplying] = useState(false);
 
+  // ─── Special / Midterm / Holiday Weeks Modal State ──────────────────────────
+  const [showWeekStatusModal, setShowWeekStatusModal] = useState(false);
+  const [selectedSpecialWeeks, setSelectedSpecialWeeks] = useState([]);
+  const [specialWeekType, setSpecialWeekType] = useState('midterm');
+  const [specialWeekCustomLabel, setSpecialWeekCustomLabel] = useState('');
+  const [specialWeekScope, setSpecialWeekScope] = useState('all'); // 'all' | 'current'
+  const [specialWeekTargetMode, setSpecialWeekTargetMode] = useState('both'); // 'both' | 'section' | 'lecture'
+  const [savingWeekStatus, setSavingWeekStatus] = useState(false);
+
   // Prevent background scrolling and viewport jumping when any modal is open
   useEffect(() => {
-    const isModalOpen = Boolean(showExportModal || showImportAttendanceModal || showCloneModal || excuseModalStudent || bulkActionConfirm || pdfExportLoading);
+    const isModalOpen = Boolean(showExportModal || showImportAttendanceModal || showCloneModal || showWeekStatusModal || excuseModalStudent || bulkActionConfirm || pdfExportLoading);
     if (isModalOpen) {
       document.body.style.overflow = 'hidden';
     } else {
@@ -145,7 +160,7 @@ export default function AttendanceTab({ user }) {
     return () => {
       document.body.style.overflow = '';
     };
-  }, [showExportModal, showImportAttendanceModal, showCloneModal, excuseModalStudent, bulkActionConfirm, pdfExportLoading]);
+  }, [showExportModal, showImportAttendanceModal, showCloneModal, showWeekStatusModal, excuseModalStudent, bulkActionConfirm, pdfExportLoading]);
 
 
   const saveSubjectBatchDates = async (subId, dateEntries = []) => {
@@ -654,6 +669,116 @@ export default function AttendanceTab({ user }) {
   }, [displayedSubjects, selectedSubject]);
 
   const currentSub = (attendanceType === 'lecture' ? allSystemSubjects : subjects).find(s => s.id === selectedSubject);
+
+  // Current week's special status (Midterm / Exam / Holiday)
+  const currentWeekSpecialStatus = useMemo(() => {
+    return getSubjectWeekStatus(currentSub, week, attendanceType);
+  }, [currentSub, week, attendanceType]);
+
+  const handleOpenWeekStatusModal = () => {
+    setSelectedSpecialWeeks([week]);
+    const existing = getSubjectWeekStatus(currentSub, week, attendanceType);
+    if (existing) {
+      setSpecialWeekType(existing.type || 'midterm');
+      const preset = WEEK_STATUS_PRESETS.find(p => p.type === existing.type);
+      setSpecialWeekCustomLabel(preset && preset.label === existing.label ? '' : existing.label);
+    } else {
+      setSpecialWeekType('midterm');
+      setSpecialWeekCustomLabel('');
+    }
+    setSpecialWeekScope('all');
+    setSpecialWeekTargetMode('both');
+    setShowWeekStatusModal(true);
+  };
+
+  const toggleSpecialWeekSelection = (wNum) => {
+    setSelectedSpecialWeeks(prev =>
+      prev.includes(wNum) ? prev.filter(n => n !== wNum) : [...prev, wNum].sort((a, b) => a - b)
+    );
+  };
+
+  const handleSaveWeekStatus = async (isClear = false) => {
+    if (selectedSpecialWeeks.length === 0) return;
+    setSavingWeekStatus(true);
+
+    try {
+      const pool = (allSystemSubjects && allSystemSubjects.length > 0) ? allSystemSubjects : subjects;
+      const targetSubs = specialWeekScope === 'all'
+        ? pool
+        : pool.filter(s => s.id === selectedSubject);
+
+      if (targetSubs.length === 0) {
+        setMessage('❌ لا توجد مواد مستهدفة للتحديث.');
+        setTimeout(() => setMessage(''), 4000);
+        return;
+      }
+
+      const preset = WEEK_STATUS_PRESETS.find(p => p.type === specialWeekType) || WEEK_STATUS_PRESETS[0];
+      const finalLabel = specialWeekCustomLabel.trim() || preset.label;
+      const statusObj = isClear ? null : { type: preset.type, label: finalLabel };
+
+      const sessionToken = user?.session_token || localStorage.getItem('gradely_session_token') || '';
+      const updatedMap = new Map();
+      let successCount = 0;
+      let failCount = 0;
+
+      // Update in parallel batches of 6 for speed and reliability
+      const batchSize = 6;
+      for (let i = 0; i < targetSubs.length; i += batchSize) {
+        const batch = targetSubs.slice(i, i + batchSize);
+        const results = await Promise.all(
+          batch.map(async (sub) => {
+            const updatedExcluded = buildUpdatedExcludedWithWeekStatus(
+              sub.excluded_students,
+              selectedSpecialWeeks,
+              statusObj,
+              specialWeekTargetMode
+            );
+            const res = await persistSubjectExcludedList(supabase, sub.id, updatedExcluded, sessionToken);
+            if (res.success) {
+              updatedMap.set(sub.id, updatedExcluded);
+              return true;
+            }
+            return false;
+          })
+        );
+        results.forEach(ok => {
+          if (ok) successCount++;
+          else failCount++;
+        });
+      }
+
+      // Immediately update local React states and invalidate cache
+      if (updatedMap.size > 0) {
+        setAllSystemSubjects(prev => prev.map(s => updatedMap.has(s.id) ? { ...s, excluded_students: updatedMap.get(s.id) } : s));
+        setSubjects(prev => prev.map(s => updatedMap.has(s.id) ? { ...s, excluded_students: updatedMap.get(s.id) } : s));
+        cacheManager.invalidate('admin_subjects_base');
+      }
+
+      const weeksStr = selectedSpecialWeeks.map(w => `أسبوع ${w}`).join('، ');
+      const scopeStr = specialWeekScope === 'all'
+        ? `لجميع المواد (${successCount} مادة) وجميع الطلاب`
+        : `لمادة ${currentSub?.name || ''}`;
+
+      if (successCount > 0) {
+        if (isClear) {
+          setMessage(`✅ تم إلغاء التحديد عن (${weeksStr}) وإعادتها للرصد العادي ${scopeStr} بنجاح!`);
+        } else {
+          setMessage(`✅ تم تحديد (${weeksStr}) كـ "${finalLabel}" ${scopeStr} بنجاح!${failCount > 0 ? ` (تعذر تحديث ${failCount} مادة)` : ''}`);
+        }
+        setShowWeekStatusModal(false);
+      } else {
+        setMessage('❌ تعذر حفظ التعديلات. يرجى التأكد من الاتصال بالإنترنت أو صلاحيات الحساب.');
+      }
+      setTimeout(() => setMessage(''), 6000);
+    } catch (err) {
+      console.error('Save special week status error:', err);
+      setMessage('❌ حدث خطأ أثناء حفظ إعدادات الأسبوع.');
+      setTimeout(() => setMessage(''), 4000);
+    } finally {
+      setSavingWeekStatus(false);
+    }
+  };
 
   // Local state override for immediate, zero-latency toggle feedback
   const [localSecPartOverride, setLocalSecPartOverride] = useState({});
@@ -2134,6 +2259,25 @@ export default function AttendanceTab({ user }) {
 
           <button 
             className="btn-secondary" 
+            onClick={handleOpenWeekStatusModal}
+            style={{
+              borderColor: 'rgba(139, 92, 246, 0.5)',
+              color: '#c4b5fd',
+              background: 'rgba(139, 92, 246, 0.1)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '9px 16px',
+              fontSize: '0.9rem',
+              fontWeight: 700
+            }}
+            title="تحديد أسبوع كامل كفترة ميدتيرم أو امتحانات أو إجازة رسمية لكل المواد والطلاب بدون رصد"
+          >
+            <Calendar size={18} /> 📝 تحديد أسبوع ميدتيرم / إجازة
+          </button>
+
+          <button 
+            className="btn-secondary" 
             onClick={() => setShowImportAttendanceModal(true)} 
             disabled={!selectedSubject}
             style={{borderColor:'rgba(79, 70, 229, 0.4)',color:'var(--primary-hover)',display:'flex',alignItems:'center',gap:'8px',padding:'9px 16px',fontSize:'0.9rem'}}
@@ -2279,9 +2423,10 @@ export default function AttendanceTab({ user }) {
                 const isCurrent = w === getAcademicWeekFromDate();
                 const startStr = formatDisplayDate(getWeekDefaultDate(w));
                 const endStr = formatDisplayDate(getWeekEndDate(w));
+                const wStatus = getSubjectWeekStatus(currentSub, w, attendanceType);
                 return (
                   <option key={w} value={w}>
-                    الأسبوع {w} ({startStr} - {endStr}){isCurrent ? ' 📍 (الأسبوع الحالي)' : ''}
+                    الأسبوع {w} ({startStr} - {endStr}){wStatus ? ` — ${wStatus.icon} ${wStatus.label}` : ''}{isCurrent ? ' 📍 (الأسبوع الحالي)' : ''}
                   </option>
                 );
               })}
@@ -2328,6 +2473,54 @@ export default function AttendanceTab({ user }) {
           />
         </div>
       </div>
+
+      {/* Special Week (Midterm / Exam / Holiday) Banner */}
+      {currentWeekSpecialStatus && (
+        <div
+          className="fade-in"
+          style={{
+            background: currentWeekSpecialStatus.bg,
+            border: `1.5px solid ${currentWeekSpecialStatus.border}`,
+            color: currentWeekSpecialStatus.color,
+            padding: '14px 18px',
+            borderRadius: '12px',
+            marginBottom: '1.2rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '12px'
+          }}
+        >
+          <div style={{display:'flex',alignItems:'center',gap:'12px'}}>
+            <span style={{fontSize:'1.5rem',lineHeight:1}}>{currentWeekSpecialStatus.icon}</span>
+            <div>
+              <div style={{fontWeight:800,fontSize:'1rem',color:'var(--text-main)'}}>
+                الأسبوع {week} محدد حالياً كـ «{currentWeekSpecialStatus.label}»
+              </div>
+              <div style={{fontSize:'0.85rem',color:currentWeekSpecialStatus.color,marginTop:'2px'}}>
+                يظهر هذا الأسبوع للطلاب كـ «{currentWeekSpecialStatus.label} — بدون رصد» ولا يُحسب ضمن الغياب.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleOpenWeekStatusModal}
+            style={{
+              borderColor: currentWeekSpecialStatus.border,
+              color: currentWeekSpecialStatus.color,
+              background: 'rgba(15, 23, 42, 0.35)',
+              padding: '6px 14px',
+              fontSize: '0.85rem',
+              fontWeight: 700,
+              minHeight: '36px'
+            }}
+          >
+            تعديل / إلغاء التحديد
+          </button>
+        </div>
+      )}
 
       {/* Offline Notice Banner */}
       {offlineNotice && (
@@ -4488,6 +4681,301 @@ export default function AttendanceTab({ user }) {
               >
                 {bulkActionConfirm.btnText}
               </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* SPECIAL / MIDTERM / HOLIDAY WEEK CONFIGURATION MODAL */}
+      {showWeekStatusModal && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.85)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 99999,
+            padding: 'clamp(0.8rem, 3vw, 1.5rem)',
+            boxSizing: 'border-box'
+          }}
+          onClick={e => { if (e.target === e.currentTarget && !savingWeekStatus) setShowWeekStatusModal(false); }}
+        >
+          <div
+            className="panel fade-in"
+            style={{
+              maxWidth: '580px',
+              width: '100%',
+              maxHeight: '92vh',
+              overflowY: 'auto',
+              border: '1px solid rgba(139, 92, 246, 0.45)',
+              boxShadow: '0 25px 60px -15px rgba(0, 0, 0, 0.85)',
+              borderRadius: '16px',
+              padding: 'clamp(16px, 3vw, 24px)'
+            }}
+          >
+            {/* Modal Header */}
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1.2rem',borderBottom:'1px solid var(--border)',paddingBottom:'0.8rem'}}>
+              <div style={{display:'flex',alignItems:'center',gap:'10px'}}>
+                <span style={{fontSize:'1.4rem'}}>📝</span>
+                <div>
+                  <h3 style={{margin:0,fontSize:'1.2rem',fontWeight:800,color:'var(--text-main)'}}>
+                    تحديد أسابيع الميدتيرم / الإجازات
+                  </h3>
+                  <div style={{fontSize:'0.8rem',color:'var(--text-muted)',marginTop:'2px'}}>
+                    تحديد أسابيع بدون رصد غياب لتظهر بوضوح في لوحة الطالب والتقارير
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingWeekStatus}
+                onClick={() => setShowWeekStatusModal(false)}
+                style={{background:'none',border:'none',color:'var(--text-muted)',cursor:'pointer',padding:'4px'}}
+              >
+                <X size={22} />
+              </button>
+            </div>
+
+            <div style={{display:'flex',flexDirection:'column',gap:'1.1rem'}}>
+              {/* Step 1: Select Weeks */}
+              <div>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'8px'}}>
+                  <label style={{fontWeight:800,fontSize:'0.92rem',color:'#c4b5fd'}}>
+                    1. اختر الأسبوع أو الأسابيع (يمكنك اختيار أكثر من أسبوع مثل 7 و 8):
+                  </label>
+                  {selectedSpecialWeeks.length > 0 && (
+                    <span style={{fontSize:'0.78rem',color:'var(--text-muted)'}}>
+                      المحدد: <strong style={{color:'#c4b5fd'}}>{selectedSpecialWeeks.length}</strong>
+                    </span>
+                  )}
+                </div>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill, minmax(115px, 1fr))',gap:'8px'}}>
+                  {Array.from({ length: currentSub?.total_weeks || 12 }, (_, i) => i + 1).map(wNum => {
+                    const isPicked = selectedSpecialWeeks.includes(wNum);
+                    const existingSec = getSubjectWeekStatus(currentSub, wNum, 'section');
+                    const existingLec = getSubjectWeekStatus(currentSub, wNum, 'lecture');
+                    const existing = existingSec || existingLec;
+                    return (
+                      <button
+                        key={wNum}
+                        type="button"
+                        onClick={() => toggleSpecialWeekSelection(wNum)}
+                        style={{
+                          padding: '9px 6px',
+                          borderRadius: '10px',
+                          cursor: 'pointer',
+                          textAlign: 'center',
+                          transition: 'all 0.15s ease',
+                          background: isPicked ? 'rgba(139, 92, 246, 0.25)' : 'var(--bg)',
+                          border: isPicked ? '2px solid #a78bfa' : existing ? `1px solid ${existing.border}` : '1px solid var(--border)',
+                          color: isPicked ? '#fff' : 'var(--text-main)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: '3px'
+                        }}
+                      >
+                        <span style={{fontWeight:800,fontSize:'0.88rem'}}>
+                          {isPicked ? '✓ ' : ''}أسبوع {wNum}
+                        </span>
+                        {existing ? (
+                          <span style={{fontSize:'0.68rem',color:existing.color,fontWeight:700}}>
+                            {existing.icon} {existing.label}
+                          </span>
+                        ) : (
+                          <span style={{fontSize:'0.68rem',color:'var(--text-muted)'}}>
+                            {formatDisplayDate(getWeekDefaultDate(wNum))}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Reason / Label */}
+              <div>
+                <label style={{display:'block',fontWeight:800,fontSize:'0.92rem',color:'#c4b5fd',marginBottom:'8px'}}>
+                  2. سبب عدم الرصد (المسمى الظاهر للطالب):
+                </label>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(2, 1fr)',gap:'8px',marginBottom:'8px'}}>
+                  {WEEK_STATUS_PRESETS.map(p => {
+                    const active = specialWeekType === p.type;
+                    return (
+                      <button
+                        key={p.type}
+                        type="button"
+                        onClick={() => {
+                          setSpecialWeekType(p.type);
+                          setSpecialWeekCustomLabel('');
+                        }}
+                        style={{
+                          padding: '9px 12px',
+                          borderRadius: '8px',
+                          cursor: 'pointer',
+                          fontWeight: 700,
+                          fontSize: '0.88rem',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px',
+                          background: active ? p.bg : 'var(--bg)',
+                          border: active ? `1.5px solid ${p.border}` : '1px solid var(--border)',
+                          color: active ? p.color : 'var(--text-muted)'
+                        }}
+                      >
+                        <span>{p.icon}</span>
+                        <span>{p.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder="أو اكتب مسمى مخصص (اختياري، مثلاً: امتحانات الميدتيرم أو إجازة رسمية)..."
+                  value={specialWeekCustomLabel}
+                  onChange={e => setSpecialWeekCustomLabel(e.target.value)}
+                  style={{fontSize:'0.88rem',padding:'9px 12px',minHeight:'40px'}}
+                />
+              </div>
+
+              {/* Step 3: Scope (All Subjects & Students vs Current Subject) */}
+              <div>
+                <label style={{display:'block',fontWeight:800,fontSize:'0.92rem',color:'#c4b5fd',marginBottom:'8px'}}>
+                  3. نطاق التطبيق:
+                </label>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(210px, 1fr))',gap:'8px'}}>
+                  <button
+                    type="button"
+                    onClick={() => setSpecialWeekScope('all')}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      cursor: 'pointer',
+                      textAlign: 'right',
+                      background: specialWeekScope === 'all' ? 'rgba(16, 185, 129, 0.14)' : 'var(--bg)',
+                      border: specialWeekScope === 'all' ? '1.5px solid var(--success)' : '1px solid var(--border)',
+                      color: 'var(--text-main)'
+                    }}
+                  >
+                    <div style={{fontWeight:800,fontSize:'0.9rem',color: specialWeekScope === 'all' ? 'var(--success)' : 'var(--text-main)'}}>
+                      🌐 جميع المواد وجميع الطلاب
+                    </div>
+                    <div style={{fontSize:'0.75rem',color:'var(--text-muted)',marginTop:'2px'}}>
+                      يُطبق فوراً على كل المواد ({(allSystemSubjects.length || subjects.length)} مادة) وكل الفرق
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSpecialWeekScope('current')}
+                    disabled={!selectedSubject}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      cursor: !selectedSubject ? 'not-allowed' : 'pointer',
+                      textAlign: 'right',
+                      opacity: !selectedSubject ? 0.5 : 1,
+                      background: specialWeekScope === 'current' ? 'rgba(79, 70, 229, 0.16)' : 'var(--bg)',
+                      border: specialWeekScope === 'current' ? '1.5px solid var(--primary)' : '1px solid var(--border)',
+                      color: 'var(--text-main)'
+                    }}
+                  >
+                    <div style={{fontWeight:800,fontSize:'0.9rem',color: specialWeekScope === 'current' ? 'var(--primary-hover)' : 'var(--text-main)'}}>
+                      📚 المادة الحالية فقط
+                    </div>
+                    <div style={{fontSize:'0.75rem',color:'var(--text-muted)',marginTop:'2px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
+                      {currentSub ? currentSub.name : 'اختر مادة أولاً'}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Step 4: Target Mode (Sections + Lectures / Sections only / Lectures only) */}
+              <div>
+                <label style={{display:'block',fontWeight:800,fontSize:'0.92rem',color:'#c4b5fd',marginBottom:'8px'}}>
+                  4. يشمل كشف:
+                </label>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(3, 1fr)',gap:'6px'}}>
+                  {[
+                    { id: 'both', label: 'السكاشن والمحاضرات' },
+                    { id: 'section', label: 'السكاشن فقط' },
+                    { id: 'lecture', label: 'المحاضرات فقط' }
+                  ].map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSpecialWeekTargetMode(opt.id)}
+                      style={{
+                        padding: '8px 6px',
+                        borderRadius: '8px',
+                        cursor: 'pointer',
+                        fontWeight: 700,
+                        fontSize: '0.82rem',
+                        background: specialWeekTargetMode === opt.id ? 'rgba(139, 92, 246, 0.2)' : 'var(--bg)',
+                        border: specialWeekTargetMode === opt.id ? '1.5px solid #a78bfa' : '1px solid var(--border)',
+                        color: specialWeekTargetMode === opt.id ? '#e9d5ff' : 'var(--text-muted)'
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Safety Info Note */}
+              <div style={{
+                background: 'rgba(139, 92, 246, 0.08)',
+                border: '1px solid rgba(139, 92, 246, 0.25)',
+                borderRadius: '8px',
+                padding: '10px 12px',
+                fontSize: '0.8rem',
+                color: 'var(--text-muted)',
+                lineHeight: 1.5
+              }}>
+                💡 <strong style={{color:'var(--text-main)'}}>بدون أي لخبطة في الغياب:</strong> هذا الإجراء لا يضيف غياباً ولا يمسح أي حضور مسجل مسبقاً؛ فقط يميّز الأسبوع في صفحة الرصد ولوحة الطالب وتقارير الـ PDF أنه فترة ميدتيرم أو إجازة بدون رصد.
+              </div>
+
+              {/* Action Buttons */}
+              <div style={{display:'flex',gap:'10px',flexWrap:'wrap',marginTop:'4px'}}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={savingWeekStatus || selectedSpecialWeeks.length === 0}
+                  onClick={() => handleSaveWeekStatus(false)}
+                  style={{
+                    flex: 1.5,
+                    minWidth: '180px',
+                    background: '#7c3aed',
+                    fontWeight: 800,
+                    fontSize: '0.95rem'
+                  }}
+                >
+                  {savingWeekStatus ? 'جاري الحفظ والتطبيق...' : `✅ حفظ وتطبيق (${selectedSpecialWeeks.length} أسبوع)`}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={savingWeekStatus || selectedSpecialWeeks.length === 0}
+                  onClick={() => handleSaveWeekStatus(true)}
+                  style={{
+                    flex: 1,
+                    minWidth: '140px',
+                    borderColor: 'rgba(239, 68, 68, 0.4)',
+                    color: '#fca5a5',
+                    fontSize: '0.88rem',
+                    fontWeight: 700
+                  }}
+                  title="إلغاء حالة الميدتيرم/الإجازة عن الأسابيع المحددة وإعادتها للرصد العادي"
+                >
+                  إلغاء التحديد
+                </button>
+              </div>
             </div>
           </div>
         </div>,

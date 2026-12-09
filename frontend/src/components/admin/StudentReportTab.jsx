@@ -4,6 +4,7 @@ import { cacheManager, isSuperUser } from '../../utils/dataCache';
 import { printStudentReportPDF } from '../../utils/pdfHelper';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
+import { getSubjectWeekStatus } from '../../utils/weekStatusHelper';
 import { 
   Search, Printer, Calendar, BookOpen, FileText, CheckCircle2, 
   XCircle, X, ChevronDown, ChevronUp, ChevronRight, ChevronLeft, 
@@ -573,14 +574,21 @@ export default function StudentReportTab({ user }) {
                             let stBg = 'var(--surface)';
                             let stBorder = 'var(--border)';
 
-                            if (record) {
+                            const isRecorded = record && record.status && record.status !== 'unrecorded';
+                            const specialStatus = getSubjectWeekStatus(sub, w, 'section');
+
+                            if (isRecorded) {
                               if (record.status === 'present') { stLabel = 'حاضر ✓'; stColor = 'var(--success)'; stBg = 'rgba(16, 185, 129, 0.1)'; stBorder = 'rgba(16, 185, 129, 0.25)'; }
                               else if (record.status === 'absent') { stLabel = 'غائب ✗'; stColor = 'var(--danger)'; stBg = 'rgba(239, 68, 68, 0.1)'; stBorder = 'rgba(239, 68, 68, 0.25)'; }
                               else if (record.status === 'late') { stLabel = 'تأخير'; stColor = 'var(--warning)'; stBg = 'rgba(245, 158, 11, 0.1)'; stBorder = 'rgba(245, 158, 11, 0.25)'; }
                               else if (record.status === 'excused') { stLabel = 'عذر'; stColor = '#3b82f6'; stBg = 'rgba(59, 130, 246, 0.1)'; stBorder = 'rgba(59, 130, 246, 0.25)'; }
+                            } else if (specialStatus) {
+                              stLabel = `${specialStatus.icon} ${specialStatus.label}`;
+                              stColor = specialStatus.color;
+                              stBg = specialStatus.bg;
+                              stBorder = specialStatus.border;
                             }
 
-                            const isRecorded = record && record.status && record.status !== 'unrecorded';
                             const stuSec = getStudentSubSection(selectedStudent, sub.id);
                             const wDate = getSubjectWeekDate(sub, w, stuSec, record);
                             return (
