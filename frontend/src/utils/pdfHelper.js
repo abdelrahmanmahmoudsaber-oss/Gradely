@@ -7,6 +7,7 @@
 import { getSectionInstructorName as resolveSectionTA } from './sectionHelper';
 import { getStudentLectureGroup as defaultGetStudentLectureGroup, resolveStudentSubSection } from './excelHelper';
 import { getSubjectWeekStatus } from './weekStatusHelper';
+import { isStudentGradeWithheld } from './gradeConfigHelper';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import DOMPurify from 'dompurify';
@@ -171,26 +172,35 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
 
     let gradesCardsHtml = '';
     if (includeGrades) {
-      gradesCardsHtml = `
-        <table class="grades-table">
-          <thead>
-            <tr>
-              ${includeQuizzes ? '<th>كويز 1</th><th>كويز 2</th>' : ''}
-              ${includeProject ? '<th>المشروع</th>' : ''}
-              ${includeAttendanceScore ? '<th>درجة الحضور</th>' : ''}
-              ${includeTotal ? '<th class="total-th">المجموع الكلي</th>' : ''}
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              ${includeQuizzes ? `<td>${g.quiz_1 !== null && g.quiz_1 !== undefined ? g.quiz_1 : 'لم ترصد'}</td><td>${g.quiz_2 !== null && g.quiz_2 !== undefined ? g.quiz_2 : 'لم ترصد'}</td>` : ''}
-              ${includeProject ? `<td>${g.project !== null && g.project !== undefined ? g.project : 'لم ترصد'}</td>` : ''}
-              ${includeAttendanceScore ? `<td style="color: #059669; font-weight: bold;">${g.attendance_score !== null && g.attendance_score !== undefined ? g.attendance_score : 'لم ترصد'}</td>` : ''}
-              ${includeTotal ? `<td class="total-td">${(g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0)}</td>` : ''}
-            </tr>
-          </tbody>
-        </table>
-      `;
+      const isWithheldForPdf = Boolean(options?.respectWithheld) && isStudentGradeWithheld(sub, student?.user_id);
+      if (isWithheldForPdf) {
+        gradesCardsHtml = `
+          <div style="background:#fef2f2;border:1.5px solid #ef4444;color:#991b1b;border-radius:8px;padding:12px 14px;text-align:center;font-weight:800;margin-bottom:10px;">
+            🔒 تم حجب النتيجة في هذه المادة
+          </div>
+        `;
+      } else {
+        gradesCardsHtml = `
+          <table class="grades-table">
+            <thead>
+              <tr>
+                ${includeQuizzes ? '<th>كويز 1</th><th>كويز 2</th>' : ''}
+                ${includeProject ? '<th>المشروع</th>' : ''}
+                ${includeAttendanceScore ? '<th>درجة الحضور</th>' : ''}
+                ${includeTotal ? '<th class="total-th">المجموع الكلي</th>' : ''}
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                ${includeQuizzes ? `<td>${g.quiz_1 !== null && g.quiz_1 !== undefined ? g.quiz_1 : 'لم ترصد'}</td><td>${g.quiz_2 !== null && g.quiz_2 !== undefined ? g.quiz_2 : 'لم ترصد'}</td>` : ''}
+                ${includeProject ? `<td>${g.project !== null && g.project !== undefined ? g.project : 'لم ترصد'}</td>` : ''}
+                ${includeAttendanceScore ? `<td style="color: #059669; font-weight: bold;">${g.attendance_score !== null && g.attendance_score !== undefined ? g.attendance_score : 'لم ترصد'}</td>` : ''}
+                ${includeTotal ? `<td class="total-td">${(g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0)}</td>` : ''}
+              </tr>
+            </tbody>
+          </table>
+        `;
+      }
     }
 
     let weeksGridHtml = '';

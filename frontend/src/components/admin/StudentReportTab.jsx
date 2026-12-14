@@ -5,6 +5,7 @@ import { printStudentReportPDF } from '../../utils/pdfHelper';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
 import { getSubjectWeekStatus } from '../../utils/weekStatusHelper';
+import { isStudentGradeWithheld } from '../../utils/gradeConfigHelper';
 import { 
   Search, Printer, Calendar, BookOpen, FileText, CheckCircle2, 
   XCircle, X, ChevronDown, ChevronUp, ChevronRight, ChevronLeft, 
@@ -516,6 +517,11 @@ export default function StudentReportTab({ user }) {
                           <span className="badge" style={{background:'rgba(79, 70, 229, 0.1)',color:'var(--primary-hover)',border:'1px solid rgba(79, 70, 229, 0.25)',fontSize:'0.8rem'}}>
                             فرقة المقرر: {normalizeYear(sub.year_level)}
                           </span>
+                          {isStudentGradeWithheld(sub, selectedStudent?.user_id) && (
+                            <span className="badge" style={{background:'rgba(239, 68, 68, 0.14)',color:'#fca5a5',border:'1px solid rgba(239, 68, 68, 0.4)',fontSize:'0.78rem',fontWeight:800}}>
+                              🔒 النتيجة محجوبة عن الطالب
+                            </span>
+                          )}
                         </div>
                         <div style={{fontSize:'0.88rem',color:'var(--text-muted)'}}>
                           المعيد: <strong style={{color:'var(--text-main)'}}>{getSectionInstructorName(sub.id, getStudentSubSection(selectedStudent, sub.id))}</strong>

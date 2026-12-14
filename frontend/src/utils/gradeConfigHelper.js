@@ -247,3 +247,96 @@ export async function saveSubjectGradeConfig(supabase, subjectId, options = {}) 
 
   return cleanList;
 }
+
+export const WITHHOLD_GRADE_PREFIX = 'WITHHOLD_GRADE:';
+
+/**
+ * Returns a Set of normalized (lowercase, trimmed) student user_ids whose grades
+ * are currently withheld ("تم حجب النتيجة") in the given subject.
+ */
+export function getWithheldStudentsSet(subject) {
+  const set = new Set();
+  if (!subject || !Array.isArray(subject.excluded_students)) return set;
+  for (const item of subject.excluded_students) {
+    if (typeof item === 'string' && item.startsWith(WITHHOLD_GRADE_PREFIX)) {
+      const uid = item.slice(WITHHOLD_GRADE_PREFIX.length).trim().toLowerCase();
+      if (uid) set.add(uid);
+    }
+  }
+  return set;
+}
+
+/**
+ * Checks whether a specific student's grades are withheld in a given subject.
+ */
+export function isStudentGradeWithheld(subject, studentUserId) {
+  if (!subject || !studentUserId) return false;
+  const normId = String(studentUserId).trim().toLowerCase();
+  return getWithheldStudentsSet(subject).has(normId);
+}
+
+/**
+ * Toggles the "تم حجب النتيجة" (withhold result) flag for a specific student in a subject.
+ * Preserves all existing grades, Excel imports, visibility configs, and week metadata.
+ */
+export async function toggleStudentGradeWithhold({
+  supabase,
+  subjectId,
+  studentUserId,
+  shouldWithhold,
+  sessionToken = null
+}) {
+  if (!subjectId || !studentUserId) {
+    throw new Error('Missing subjectId or studentUserId');
+  }
+
+  const normId = String(studentUserId).trim().toLowerCase();
+  const tag = `${WITHHOLD_GRADE_PREFIX}${normId}`;
+
+  const { data: targetSub, error: fetchErr } = await supabase
+    .from('subjects')
+    .select('id, excluded_students')
+    .eq('id', subjectId)
+    .single();
+
+  if (fetchErr || !targetSub) {
+    throw new Error(fetchErr?.message || 'Subject not found');
+  }
+
+  const existing = Array.isArray(targetSub.excluded_students) ? targetSub.excluded_students : [];
+  const cleanList = existing.filter(item => {
+    if (typeof item !== 'string') return true;
+    if (item.startsWith(WITHHOLD_GRADE_PREFIX)) {
+      const uid = item.slice(WITHHOLD_GRADE_PREFIX.length).trim().toLowerCase();
+      return uid !== normId;
+    }
+    return true;
+  });
+
+  if (shouldWithhold) {
+    cleanList.push(tag);
+  }
+
+  const token = sessionToken || (typeof localStorage !== 'undefined' ? localStorage.getItem('gradely_session_token') : null);
+  try {
+    const { error: rpcErr } = await supabase.rpc('save_subject_grade_config', {
+      p_subject_id: subjectId,
+      p_excluded_students: cleanList,
+      p_session_token: token
+    });
+    if (!rpcErr) {
+      return cleanList;
+    }
+  } catch (_) {}
+
+  const { error: updateErr } = await supabase
+    .from('subjects')
+    .update({ excluded_students: cleanList })
+    .eq('id', subjectId);
+
+  if (updateErr) {
+    throw updateErr;
+  }
+
+  return cleanList;
+}

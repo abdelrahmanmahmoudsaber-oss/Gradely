@@ -13,6 +13,7 @@ import {
   parseGradeConfigs,
   getSubjectVisibility,
   getSubjectMaxScores,
+  isStudentGradeWithheld,
   DEFAULT_VISIBILITY,
   DEFAULT_MAX_SCORES
 } from '../utils/gradeConfigHelper';
@@ -695,6 +696,7 @@ export default function StudentDashboard({ user, onLogout }) {
         includeAttendanceScore: currentSubVis.showAttendanceScore,
         includeTotal: currentSubVis.showTotal,
         selectedSubjectIds: subjects.map(s => s.id),
+        respectWithheld: true,
         getSectionInstructorName: (subId, sec) => getSectionInstructorName(subId, sec)
       }
     });
@@ -740,16 +742,19 @@ export default function StudentDashboard({ user, onLogout }) {
     const rawG = grades.find(grd => grd.subject_id === sub.id) || {};
     const g = { ...rawG, ...(rawG.custom_grades || {}) };
     const subVis = getSubVisibility(sub.id);
+    const isSubWithheld = isStudentGradeWithheld(sub, user?.user_id);
     let subTotal = 0;
-    if (subVis.showQuiz1) subTotal += (g.quiz_1 || 0);
-    if (subVis.showQuiz2) subTotal += (g.quiz_2 || 0);
-    if (subVis.showProject) subTotal += (g.project || 0);
-    if (subVis.showAttendanceScore) subTotal += (g.attendance_score || 0);
-    customColumnsList
-      .filter(col => (col.scope === 'global' || col.scope === sub.id) && subVis[col.id] !== false)
-      .forEach(col => {
-        subTotal += (parseFloat(g[col.id]) || 0);
-      });
+    if (!isSubWithheld) {
+      if (subVis.showQuiz1) subTotal += (g.quiz_1 || 0);
+      if (subVis.showQuiz2) subTotal += (g.quiz_2 || 0);
+      if (subVis.showProject) subTotal += (g.project || 0);
+      if (subVis.showAttendanceScore) subTotal += (g.attendance_score || 0);
+      customColumnsList
+        .filter(col => (col.scope === 'global' || col.scope === sub.id) && subVis[col.id] !== false)
+        .forEach(col => {
+          subTotal += (parseFloat(g[col.id]) || 0);
+        });
+    }
 
     if (subAtt.length > 0 && subRate > highestRate) {
       highestRate = subRate;
@@ -833,9 +838,11 @@ export default function StudentDashboard({ user, onLogout }) {
     });
 
   // Effective Section Attendance and View Mode logic
+  const isCurrentSubjectWithheld = isStudentGradeWithheld(currentSubject, user?.user_id);
+  const canShowGradesTab = hasAnyGradeVisible || isCurrentSubjectWithheld;
   const showSectionAttendance = currentSubVis.showAttendanceTab !== false;
   const effectiveAttSubMode = !showSectionAttendance ? 'lecture' : attSubMode;
-  const effectiveViewMode = (!hasAnyGradeVisible && viewMode === 'grades') ? 'attendance' : viewMode;
+  const effectiveViewMode = (!canShowGradesTab && viewMode === 'grades') ? 'attendance' : viewMode;
 
   return (
     <div style={{minHeight: '100vh', width: '100%', flex: 1, background: 'var(--bg)', display: 'flex', flexDirection: 'column', overflowX: 'hidden'}}>
@@ -1091,8 +1098,8 @@ export default function StudentDashboard({ user, onLogout }) {
                 </p>
               </div>
 
-              {/* View Toggle (Shown when grades exist so student can switch between grades and attendance) */}
-              {hasAnyGradeVisible && (
+              {/* View Toggle (Shown when grades exist or withheld so student can switch between grades and attendance) */}
+              {canShowGradesTab && (
                 <div style={{display: 'flex', gap: '6px', background: 'var(--bg)', padding: '4px', borderRadius: '8px', border: '1px solid var(--border)'}}>
                   <button 
                     onClick={() => setViewMode('attendance')}
@@ -1443,11 +1450,41 @@ export default function StudentDashboard({ user, onLogout }) {
               </div>
             )}
 
-            {/* Grades View (Dynamically respecting visibility toggles) */}
+            {/* Grades View (Dynamically respecting visibility toggles & per-student withhold) */}
             {effectiveViewMode === 'grades' && (
               <div className="fade-in">
                 
-                {hasAnyGradeVisible ? (
+                {isCurrentSubjectWithheld ? (
+                  <div style={{
+                    background: 'linear-gradient(145deg, rgba(239, 68, 68, 0.1) 0%, rgba(15, 23, 42, 0.6) 100%)',
+                    border: '1.5px solid rgba(239, 68, 68, 0.45)',
+                    borderRadius: '14px',
+                    padding: '2.4rem 1.5rem',
+                    textAlign: 'center',
+                    boxShadow: '0 8px 24px rgba(239, 68, 68, 0.1)'
+                  }}>
+                    <div style={{
+                      width: '58px',
+                      height: '58px',
+                      borderRadius: '50%',
+                      background: 'rgba(239, 68, 68, 0.16)',
+                      border: '1px solid rgba(239, 68, 68, 0.4)',
+                      color: '#f87171',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      marginBottom: '1rem'
+                    }}>
+                      <Lock size={28} />
+                    </div>
+                    <h3 style={{margin: '0 0 8px 0', fontSize: '1.35rem', fontWeight: 800, color: '#fca5a5'}}>
+                      تم حجب النتيجة
+                    </h3>
+                    <p style={{margin: 0, fontSize: '0.95rem', color: 'var(--text-muted)', maxWidth: '460px', marginInline: 'auto', lineHeight: 1.6}}>
+                      تم حجب درجاتك في هذه المادة مؤقتاً من قِبل المعيد أو المشرف. يرجى مراجعة المعيد للاستفسار.
+                    </p>
+                  </div>
+                ) : hasAnyGradeVisible ? (
                   <>
                     <div style={{display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem', marginBottom: '1.5rem'}}>
                       {currentSubVis.showQuiz1 && (

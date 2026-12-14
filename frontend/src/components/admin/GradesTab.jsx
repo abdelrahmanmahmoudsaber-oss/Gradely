@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../supabaseClient';
 import { exportExcelFile, parseExcelFile, resolveStudentSubSection, sortStudentsStandard, normalizeSubjectNameForMatch } from '../../utils/excelHelper';
 import { cacheManager, isSuperUser } from '../../utils/dataCache';
-import { Download, Upload, Save, Users, Filter, BookOpen, AlertCircle, Plus, X, Check, Eye, EyeOff, Bell, Send, Search, RotateCcw, AlertTriangle, FileSpreadsheet } from 'lucide-react';
+import { Download, Upload, Save, Users, Filter, BookOpen, AlertCircle, Plus, X, Check, Eye, EyeOff, Bell, Send, Search, RotateCcw, AlertTriangle, FileSpreadsheet, Lock, Unlock } from 'lucide-react';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
 import { 
@@ -10,6 +10,9 @@ import {
   getSubjectVisibility, 
   getSubjectMaxScores, 
   saveSubjectGradeConfig, 
+  isStudentGradeWithheld,
+  getWithheldStudentsSet,
+  toggleStudentGradeWithhold,
   DEFAULT_VISIBILITY, 
   DEFAULT_MAX_SCORES 
 } from '../../utils/gradeConfigHelper';
@@ -32,6 +35,7 @@ export default function GradesTab({ user }) {
 
   // Student Search filter state
   const [searchQuery, setSearchQuery] = useState('');
+  const [withholdingStudentId, setWithholdingStudentId] = useState(null);
 
   // Reset / Zero-out Column modal state
   const [showResetModal, setShowResetModal] = useState(false);
@@ -74,6 +78,42 @@ export default function GradesTab({ user }) {
       } catch (_) {}
     }
     return token;
+  };
+
+  const handleToggleWithhold = async (stu) => {
+    if (!selectedSubject || !stu?.user_id || withholdingStudentId) return;
+    const targetSub = subjects.find(s => s.id === selectedSubject);
+    if (!targetSub) return;
+
+    const currentlyWithheld = isStudentGradeWithheld(targetSub, stu.user_id);
+    const shouldWithhold = !currentlyWithheld;
+    setWithholdingStudentId(stu.user_id);
+
+    try {
+      const updatedExcluded = await toggleStudentGradeWithhold({
+        supabase,
+        subjectId: selectedSubject,
+        studentUserId: stu.user_id,
+        shouldWithhold,
+        sessionToken: getSessionToken()
+      });
+
+      setSubjects(prev => prev.map(s => s.id === selectedSubject ? { ...s, excluded_students: updatedExcluded } : s));
+      cacheManager.invalidate('admin_subjects_base');
+
+      if (shouldWithhold) {
+        setMessage(`✅ 🔒 تم حجب النتيجة عن الطالب (${stu.name}) — الدرجات محفوظة لديك ويمكنك تعديلها أو فك الحجب في أي وقت.`);
+      } else {
+        setMessage(`✅ 🔓 تم فك الحجب عن الطالب (${stu.name}) — ستظهر له درجاته المرصودة بشكل طبيعي الآن.`);
+      }
+      setTimeout(() => setMessage(''), 5000);
+    } catch (err) {
+      console.error('Toggle withhold error:', err);
+      setMessage(`❌ تعذر تحديث حالة حجب النتيجة: ${err?.message || 'حدث خطأ غير متوقع'}`);
+      setTimeout(() => setMessage(''), 5000);
+    } finally {
+      setWithholdingStudentId(null);
+    }
   };
 
   const normalizeYear = (yr) => {
@@ -1565,6 +1605,25 @@ export default function GradesTab({ user }) {
                       </span>
                     </div>
                   </th>
+
+                  {/* Per-Student Result Withhold Status */}
+                  <th style={{padding:'12px 14px',textAlign:'center',whiteSpace:'nowrap'}}>
+                    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:'4px'}}>
+                      <span>حالة النتيجة</span>
+                      {(() => {
+                        const wCount = getWithheldStudentsSet(currentSub).size;
+                        return wCount > 0 ? (
+                          <span style={{fontSize:'0.72rem',color:'#f87171',fontWeight:800}}>
+                            🔒 {wCount} محجوب
+                          </span>
+                        ) : (
+                          <span style={{fontSize:'0.72rem',color:'var(--text-muted)'}}>
+                            حجب / إظهار
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  </th>
                 </tr>
               </thead>
             <tbody>
@@ -1572,11 +1631,39 @@ export default function GradesTab({ user }) {
                 const g = grades[stu.user_id] || { quiz_1: 0, quiz_2: 0, project: 0, attendance_score: 0 };
                 let total = (g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0);
                 activeCustomCols.forEach(col => { total += (g[col.id] || 0); });
+                const isWithheld = isStudentGradeWithheld(currentSub, stu.user_id);
+                const isTogglingThis = withholdingStudentId === stu.user_id;
 
                 return (
-                  <tr key={stu.id} style={{borderBottom:'1px solid var(--border)'}}>
+                  <tr
+                    key={stu.id}
+                    style={{
+                      borderBottom:'1px solid var(--border)',
+                      background: isWithheld ? 'rgba(239, 68, 68, 0.06)' : 'transparent'
+                    }}
+                  >
                     <td style={{padding:'14px 16px',fontWeight:'bold'}}>{stu.user_id}</td>
-                    <td style={{padding:'14px 16px'}}>{stu.name}</td>
+                    <td style={{padding:'14px 16px'}}>
+                      <div style={{display:'flex',alignItems:'center',gap:'8px',flexWrap:'wrap'}}>
+                        <span>{stu.name}</span>
+                        {isWithheld && (
+                          <span style={{
+                            fontSize:'0.72rem',
+                            fontWeight:800,
+                            padding:'2px 7px',
+                            borderRadius:'6px',
+                            background:'rgba(239, 68, 68, 0.14)',
+                            color:'#f87171',
+                            border:'1px solid rgba(239, 68, 68, 0.35)',
+                            display:'inline-flex',
+                            alignItems:'center',
+                            gap:'4px'
+                          }}>
+                            <Lock size={11} /> محجوبة عن الطالب
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td style={{padding:'14px 16px'}}>
                       <span className="badge" style={{background:'rgba(16, 185, 129, 0.1)',color:'var(--success)',border:'1px solid rgba(16, 185, 129, 0.2)'}}>
                         {getStudentSubSection(stu, selectedSubject)}
@@ -1608,18 +1695,56 @@ export default function GradesTab({ user }) {
                     <td style={{padding:'14px 16px',textAlign:'center',fontWeight:'bold',color:'var(--primary-hover)',fontSize:'1.1rem'}}>
                       {total}
                     </td>
+                    <td style={{padding:'10px 12px',textAlign:'center'}}>
+                      <button
+                        type="button"
+                        disabled={Boolean(withholdingStudentId)}
+                        onClick={() => handleToggleWithhold(stu)}
+                        title={isWithheld ? 'النتيجة محجوبة عن الطالب — اضغط لفك الحجب وإظهار الدرجات' : 'اضغط لحجب النتيجة عن هذا الطالب (ستبقى الدرجات محفوظة لديك)'}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: '8px',
+                          cursor: withholdingStudentId ? 'wait' : 'pointer',
+                          fontFamily: 'Cairo, sans-serif',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          whiteSpace: 'nowrap',
+                          transition: 'all 0.15s ease',
+                          background: isWithheld ? 'rgba(239, 68, 68, 0.16)' : 'rgba(255, 255, 255, 0.04)',
+                          border: isWithheld ? '1px solid rgba(239, 68, 68, 0.5)' : '1px solid var(--border)',
+                          color: isWithheld ? '#fca5a5' : 'var(--text-muted)'
+                        }}
+                      >
+                        {isTogglingThis ? (
+                          <span>جاري...</span>
+                        ) : isWithheld ? (
+                          <>
+                            <Unlock size={13} />
+                            <span>فك الحجب</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock size={13} />
+                            <span>حجب النتيجة</span>
+                          </>
+                        )}
+                      </button>
+                    </td>
                   </tr>
                 );
               })}
               {displayedEnrolledStudents.length === 0 ? (
                 <tr>
-                  <td colSpan={8 + activeCustomCols.length} style={{textAlign:'center',padding:'3rem',color:'var(--text-muted)'}}>
+                  <td colSpan={9 + activeCustomCols.length} style={{textAlign:'center',padding:'3rem',color:'var(--text-muted)'}}>
                     لا يوجد طلاب مسجلون في هذه المادة أو هذا السكشن
                   </td>
                 </tr>
               ) : filteredStudents.length === 0 ? (
                 <tr>
-                  <td colSpan={8 + activeCustomCols.length} style={{textAlign:'center',padding:'3rem',color:'var(--text-muted)'}}>
+                  <td colSpan={9 + activeCustomCols.length} style={{textAlign:'center',padding:'3rem',color:'var(--text-muted)'}}>
                     🔍 لا توجد نتائج تطابق بحثك عن &quot;{searchQuery}&quot;
                   </td>
                 </tr>
