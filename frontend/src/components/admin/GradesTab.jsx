@@ -46,7 +46,12 @@ export default function GradesTab({ user }) {
   const [showImportModal, setShowImportModal] = useState(false);
   const [importPreviewData, setImportPreviewData] = useState(null);
   const [selectedImportCols, setSelectedImportCols] = useState({});
+  const [importMaxScores, setImportMaxScores] = useState({});
   const [confirmingImport, setConfirmingImport] = useState(false);
+
+  // Pre-Publish Max Score Confirmation Modal (when turning a column visible for students)
+  const [publishConfirm, setPublishConfirm] = useState(null); // { colKey, scoreKey, label, highestRecorded, draftMax }
+  const [publishingColumn, setPublishingColumn] = useState(false);
 
   // Grade visibility and max scores configuration state
   const [gradeConfigs, setGradeConfigs] = useState({
@@ -250,11 +255,68 @@ export default function GradesTab({ user }) {
   const currentSubVis = getSubjectVisibility(gradeConfigs.visibility, selectedSubject);
   const currentSubMaxScores = getSubjectMaxScores(gradeConfigs.maxScores, selectedSubject);
 
+  const VIS_TO_SCORE_KEY = {
+    showQuiz1: 'quiz_1',
+    showQuiz2: 'quiz_2',
+    showProject: 'project',
+    showAttendanceScore: 'attendance_score'
+  };
+
+  const suggestLogicalMaxScore = (maxFound, fallbackMax = 5) => {
+    const val = parseFloat(maxFound) || 0;
+    if (val <= 0) return fallbackMax;
+    if (val <= fallbackMax) return fallbackMax;
+    const niceSteps = [5, 10, 15, 20, 25, 30, 40, 50, 100];
+    const match = niceSteps.find(s => s >= val);
+    return match || Math.ceil(val);
+  };
+
+  const getHighestRecordedForScoreKey = (scoreKey) => {
+    let maxVal = 0;
+    Object.values(grades || {}).forEach(g => {
+      const v = parseFloat(g?.[scoreKey]);
+      if (!isNaN(v) && v > maxVal) maxVal = v;
+    });
+    return maxVal;
+  };
+
+  const getScoreKeyLabel = (colKey, scoreKey) => {
+    if (colKey === 'showQuiz1') return getColumnLabel('showQuiz1', 'كويز 1');
+    if (colKey === 'showQuiz2') return getColumnLabel('showQuiz2', 'كويز 2');
+    if (colKey === 'showProject') return getColumnLabel('showProject', 'المشروع');
+    if (colKey === 'showAttendanceScore') return getColumnLabel('showAttendanceScore', 'درجة الحضور');
+    const customCol = (gradeConfigs.customColumns || []).find(c => c.id === colKey || c.id === scoreKey);
+    return customCol ? customCol.label : colKey;
+  };
+
   const handleToggleColumnVisibility = async (colKey) => {
     if (!selectedSubject) return;
+    const willBecomeVisible = !currentSubVis[colKey];
+
+    // If turning ON visibility for a grade column (not hiding, and not Total),
+    // prompt to confirm/adjust Max Score first so TAs never accidentally show e.g. "8 من 5"
+    if (willBecomeVisible && colKey !== 'showTotal') {
+      const scoreKey = VIS_TO_SCORE_KEY[colKey] || colKey;
+      const currentMax = currentSubMaxScores[scoreKey] ?? (scoreKey === 'project' ? 10 : 5);
+      const highestRecorded = getHighestRecordedForScoreKey(scoreKey);
+      const suggestedMax = highestRecorded > currentMax
+        ? suggestLogicalMaxScore(highestRecorded, currentMax)
+        : currentMax;
+
+      setPublishConfirm({
+        colKey,
+        scoreKey,
+        label: getScoreKeyLabel(colKey, scoreKey),
+        currentMax,
+        highestRecorded,
+        draftMax: suggestedMax
+      });
+      return;
+    }
+
     const updatedVis = {
       ...currentSubVis,
-      [colKey]: !currentSubVis[colKey]
+      [colKey]: willBecomeVisible
     };
     const newVisibility = {
       ...gradeConfigs.visibility,
@@ -274,6 +336,47 @@ export default function GradesTab({ user }) {
     } catch (err) {
       console.error('Save visibility error:', err);
       setMessage('❌ فشل حفظ إعدادات الظهور');
+    }
+  };
+
+  const handleConfirmPublishColumn = async () => {
+    if (!publishConfirm || !selectedSubject) return;
+    const { colKey, scoreKey, draftMax, label } = publishConfirm;
+    const finalMax = Math.max(1, parseFloat(draftMax) || 1);
+
+    setPublishingColumn(true);
+    try {
+      const updatedVis = {
+        ...currentSubVis,
+        [colKey]: true
+      };
+      const updatedMax = {
+        ...currentSubMaxScores,
+        [scoreKey]: finalMax
+      };
+
+      setGradeConfigs(prev => ({
+        ...prev,
+        visibility: { ...prev.visibility, [selectedSubject]: updatedVis },
+        maxScores: { ...prev.maxScores, [selectedSubject]: updatedMax }
+      }));
+
+      const cleanExcluded = await saveSubjectGradeConfig(supabase, selectedSubject, {
+        visibility: updatedVis,
+        maxScores: updatedMax
+      });
+      const updatedSubs = subjects.map(s => s.id === selectedSubject ? { ...s, excluded_students: cleanExcluded } : s);
+      setSubjects(updatedSubs);
+      cacheManager.set('admin_subjects_base', updatedSubs);
+
+      setPublishConfirm(null);
+      setMessage(`✅ تم تأكيد الدرجة العظمى (${finalMax}) وإظهار «${label}» للطلاب بنجاح!`);
+      setTimeout(() => setMessage(''), 4000);
+    } catch (err) {
+      console.error('Confirm publish column error:', err);
+      setMessage('❌ فشل حفظ إعدادات الظهور والدرجة العظمى');
+    } finally {
+      setPublishingColumn(false);
     }
   };
 
@@ -942,11 +1045,33 @@ export default function GradesTab({ user }) {
         }
       });
 
+      const extractRowColNumericValue = (r, col) => {
+        if (col.id === 'quiz_1') return parseFloat(r['كويز 1'] ?? r['Quiz 1'] ?? r['quiz 1'] ?? r[getColumnLabel('showQuiz1', 'كويز 1')]);
+        if (col.id === 'quiz_2') return parseFloat(r['كويز 2'] ?? r['Quiz 2'] ?? r['quiz 2'] ?? r[getColumnLabel('showQuiz2', 'كويز 2')]);
+        if (col.id === 'project') return parseFloat(r['المشروع'] ?? r['Project'] ?? r['project'] ?? r[getColumnLabel('showProject', 'المشروع')]);
+        if (col.id === 'attendance_score') return parseFloat(r['درجة الحضور'] ?? r['الحضور'] ?? r['Attendance'] ?? r['attendance'] ?? r[getColumnLabel('showAttendanceScore', 'درجة الحضور')]);
+        return parseFloat(r[col.label] ?? r[col.id]);
+      };
+
       const initialSelected = {};
+      const initialMaxScores = {};
+      const colMaxFoundMap = {};
+
       detectedCols.forEach(col => {
         initialSelected[col.id] = true;
+        let maxFound = 0;
+        matchedRows.forEach(r => {
+          const num = extractRowColNumericValue(r, col);
+          if (!isNaN(num) && num > maxFound) maxFound = num;
+        });
+        colMaxFoundMap[col.id] = maxFound;
+        const currentMax = currentSubMaxScores[col.id] ?? (col.id === 'project' ? 10 : 5);
+        initialMaxScores[col.id] = maxFound > currentMax
+          ? suggestLogicalMaxScore(maxFound, currentMax)
+          : currentMax;
       });
       setSelectedImportCols(initialSelected);
+      setImportMaxScores(initialMaxScores);
 
       setImportPreviewData({
         fileName: file.name,
@@ -956,6 +1081,7 @@ export default function GradesTab({ user }) {
         matchedRows,
         unmatchedRows,
         detectedCols,
+        colMaxFoundMap,
         samplePreview: matchedRows.slice(0, 5)
       });
       setShowImportModal(true);
@@ -1077,6 +1203,36 @@ export default function GradesTab({ user }) {
         }
       }
 
+      // Also persist any max scores confirmed/adjusted inside the Import Preview Modal
+      const updatedMaxScores = { ...currentSubMaxScores };
+      let maxScoresChanged = false;
+      (importPreviewData.detectedCols || []).forEach(col => {
+        if (selectedImportCols[col.id] && importMaxScores[col.id] !== undefined) {
+          const parsedMax = Math.max(1, parseFloat(importMaxScores[col.id]) || 1);
+          if (updatedMaxScores[col.id] !== parsedMax) {
+            updatedMaxScores[col.id] = parsedMax;
+            maxScoresChanged = true;
+          }
+        }
+      });
+
+      if (maxScoresChanged) {
+        try {
+          setGradeConfigs(prev => ({
+            ...prev,
+            maxScores: { ...prev.maxScores, [selectedSubject]: updatedMaxScores }
+          }));
+          const cleanExcluded = await saveSubjectGradeConfig(supabase, selectedSubject, {
+            maxScores: updatedMaxScores
+          }, sessionToken);
+          const updatedSubs = subjects.map(s => s.id === selectedSubject ? { ...s, excluded_students: cleanExcluded } : s);
+          setSubjects(updatedSubs);
+          cacheManager.set('admin_subjects_base', updatedSubs);
+        } catch (maxErr) {
+          console.warn('Notice saving imported max scores:', maxErr);
+        }
+      }
+
       setGrades(newGrades);
       cacheManager.set('grades_' + selectedSubject, newGrades);
       fallbackList.forEach(stu => {
@@ -1086,7 +1242,7 @@ export default function GradesTab({ user }) {
 
       const importedColsCount = Object.values(selectedImportCols).filter(Boolean).length;
       setShowImportModal(false);
-      setMessage(`✅ تم استيراد وتأكيد درجات (${importPreviewData.matchedCount}) طالب لـ (${importedColsCount}) خانات محددة بنجاح!`);
+      setMessage(`✅ تم استيراد وتأكيد درجات (${importPreviewData.matchedCount}) طالب لـ (${importedColsCount}) خانات محددة وضبط الدرجة العظمى بنجاح!`);
       setTimeout(() => setMessage(''), 5000);
     } catch (err) {
       console.error('Confirm import error:', err);
@@ -2142,6 +2298,111 @@ export default function GradesTab({ user }) {
               </div>
             </div>
 
+            {/* Smart Max-Score Panel for Selected Imported Columns */}
+            {importPreviewData.detectedCols.some(c => selectedImportCols[c.id]) && (
+              <div style={{
+                background: 'rgba(245, 158, 11, 0.08)',
+                border: '1.5px solid rgba(245, 158, 11, 0.35)',
+                borderRadius: '12px',
+                padding: '12px 14px',
+                marginBottom: '1.2rem'
+              }}>
+                <div style={{fontSize:'0.88rem',fontWeight:800,color:'#fbbf24',marginBottom:'8px',display:'flex',alignItems:'center',gap:'6px'}}>
+                  <span>🎯</span>
+                  <span>تحديد الدرجة العظمى (من كام) للخانات المحددة:</span>
+                </div>
+                <div style={{display:'flex',flexDirection:'column',gap:'8px'}}>
+                  {importPreviewData.detectedCols
+                    .filter(c => selectedImportCols[c.id])
+                    .map(col => {
+                      const maxFound = importPreviewData.colMaxFoundMap?.[col.id] || 0;
+                      const chosenMax = parseFloat(importMaxScores[col.id]) || 0;
+                      const currentSavedMax = currentSubMaxScores[col.id] ?? (col.id === 'project' ? 10 : 5);
+                      const isUnderMax = maxFound > 0 && chosenMax < maxFound;
+                      const wasAutoAdjusted = maxFound > currentSavedMax && chosenMax >= maxFound;
+
+                      return (
+                        <div
+                          key={col.id}
+                          style={{
+                            background: 'var(--bg)',
+                            border: isUnderMax ? '1.5px solid var(--danger)' : '1px solid var(--border)',
+                            borderRadius: '8px',
+                            padding: '10px 12px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '6px'
+                          }}
+                        >
+                          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:'8px'}}>
+                            <div>
+                              <span style={{fontWeight:800,fontSize:'0.9rem',color:'var(--text-main)'}}>{col.label}</span>
+                              {maxFound > 0 && (
+                                <span style={{fontSize:'0.76rem',color:'var(--text-muted)',marginRight:'8px'}}>
+                                  (أعلى درجة في الشيت: <strong style={{color:'var(--primary-hover)'}}>{maxFound}</strong>)
+                                </span>
+                              )}
+                            </div>
+                            <div style={{display:'flex',alignItems:'center',gap:'6px',flexWrap:'wrap'}}>
+                              <span style={{fontSize:'0.8rem',color:'var(--text-muted)',fontWeight:700}}>الدرجة من:</span>
+                              <input
+                                type="number"
+                                min="1"
+                                step="any"
+                                value={importMaxScores[col.id] ?? 5}
+                                onChange={e => setImportMaxScores(prev => ({ ...prev, [col.id]: e.target.value }))}
+                                style={{
+                                  width: '66px',
+                                  padding: '5px 8px',
+                                  textAlign: 'center',
+                                  fontWeight: 800,
+                                  fontSize: '0.92rem',
+                                  borderRadius: '6px',
+                                  border: isUnderMax ? '1.5px solid var(--danger)' : '1.5px solid var(--primary)',
+                                  background: 'var(--surface)',
+                                  color: 'var(--text-main)'
+                                }}
+                              />
+                              <div style={{display:'flex',gap:'4px'}}>
+                                {[5, 10, 15, 20, 30].map(preset => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() => setImportMaxScores(prev => ({ ...prev, [col.id]: preset }))}
+                                    style={{
+                                      padding: '3px 7px',
+                                      borderRadius: '5px',
+                                      fontSize: '0.75rem',
+                                      fontWeight: 700,
+                                      cursor: 'pointer',
+                                      border: Number(importMaxScores[col.id]) === preset ? '1px solid var(--primary)' : '1px solid var(--border)',
+                                      background: Number(importMaxScores[col.id]) === preset ? 'rgba(79, 70, 229, 0.2)' : 'transparent',
+                                      color: Number(importMaxScores[col.id]) === preset ? 'var(--primary-hover)' : 'var(--text-muted)'
+                                    }}
+                                  >
+                                    {preset}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                          {isUnderMax && (
+                            <div style={{fontSize:'0.76rem',color:'#f87171',fontWeight:700}}>
+                              ⚠️ تنبيه: أعلى درجة في الشيت ({maxFound}) أكبر من الحد الأقصى المحدد ({chosenMax}) — ستظهر للطلاب بشكل خاطئ مثل «{maxFound} من {chosenMax}»!
+                            </div>
+                          )}
+                          {wasAutoAdjusted && (
+                            <div style={{fontSize:'0.75rem',color:'var(--success)',fontWeight:700}}>
+                              ✨ تم اقتراح رفع الدرجة العظمى تلقائياً من ({currentSavedMax}) إلى ({chosenMax}) لتناسب أعلى درجة في الشيت ({maxFound}).
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
             {/* Unmatched Students Warning (if any) */}
             {importPreviewData.unmatchedRows.length > 0 && (
               <div style={{background:'rgba(245, 158, 11, 0.1)',border:'1px solid rgba(245, 158, 11, 0.3)',borderRadius:'8px',padding:'12px',marginBottom:'1.2rem'}}>
@@ -2221,6 +2482,128 @@ export default function GradesTab({ user }) {
                 }}
               >
                 <Check size={18} /> {confirmingImport ? 'جاري الرصد والحفظ السحابي...' : !Object.values(selectedImportCols).some(Boolean) ? 'يرجى تحديد خانة واحدة على الأقل' : `تأكيد واستيراد (${importPreviewData.matchedCount} طالب) للخانة المحددة`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM MAX SCORE BEFORE PUBLISHING / SHOWING A COLUMN TO STUDENTS */}
+      {publishConfirm && (
+        <div
+          style={{
+            position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000, padding: '1rem'
+          }}
+          onClick={e => { if (e.target === e.currentTarget && !publishingColumn) setPublishConfirm(null); }}
+        >
+          <div className="panel fade-in" style={{maxWidth: '460px', width: '100%', border: '1.5px solid rgba(16, 185, 129, 0.45)', borderRadius: '16px', padding: '1.4rem'}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem',borderBottom:'1px solid var(--border)',paddingBottom:'0.8rem'}}>
+              <h3 style={{margin:0,fontSize:'1.12rem',fontWeight:800,color:'var(--success)',display:'flex',alignItems:'center',gap:'8px'}}>
+                <Eye size={20} /> تأكيد الدرجة العظمى قبل الإظهار
+              </h3>
+              <button
+                type="button"
+                disabled={publishingColumn}
+                onClick={() => setPublishConfirm(null)}
+                style={{background:'none',border:'none',color:'var(--text-muted)',cursor:'pointer'}}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{marginBottom:'1rem',fontSize:'0.92rem',color:'var(--text-main)',lineHeight:1.6}}>
+              أنت على وشك إظهار خانة <strong style={{color:'var(--primary-hover)'}}>«{publishConfirm.label}»</strong> للطلاب. يرجى التأكد من الدرجة العظمى (من كام) قبل الظهور:
+            </div>
+
+            {publishConfirm.highestRecorded > 0 && (
+              <div style={{
+                background: (parseFloat(publishConfirm.draftMax) || 0) < publishConfirm.highestRecorded
+                  ? 'rgba(239, 68, 68, 0.12)'
+                  : publishConfirm.highestRecorded > publishConfirm.currentMax
+                    ? 'rgba(245, 158, 11, 0.12)'
+                    : 'var(--bg)',
+                border: (parseFloat(publishConfirm.draftMax) || 0) < publishConfirm.highestRecorded
+                  ? '1px solid rgba(239, 68, 68, 0.45)'
+                  : publishConfirm.highestRecorded > publishConfirm.currentMax
+                    ? '1px solid rgba(245, 158, 11, 0.4)'
+                    : '1px solid var(--border)',
+                borderRadius: '10px',
+                padding: '10px 12px',
+                marginBottom: '1rem',
+                fontSize: '0.84rem'
+              }}>
+                <div style={{fontWeight:700,color:'var(--text-main)'}}>
+                  📊 أعلى درجة مرصودة حالياً في هذه الخانة: <strong style={{color:'var(--primary-hover)',fontSize:'0.95rem'}}>{publishConfirm.highestRecorded}</strong>
+                </div>
+                {(parseFloat(publishConfirm.draftMax) || 0) < publishConfirm.highestRecorded ? (
+                  <div style={{color:'#f87171',fontWeight:700,marginTop:'4px'}}>
+                    ⚠️ تنبيه: الدرجة العظمى ({publishConfirm.draftMax}) أصغر من أعلى درجة مرصودة ({publishConfirm.highestRecorded})! ستظهر للطالب بشكل خاطئ «{publishConfirm.highestRecorded} من {publishConfirm.draftMax}».
+                  </div>
+                ) : publishConfirm.highestRecorded > publishConfirm.currentMax ? (
+                  <div style={{color:'#fbbf24',fontWeight:700,marginTop:'4px'}}>
+                    ✨ تم تعديل الاقتراح تلقائياً من ({publishConfirm.currentMax}) إلى ({publishConfirm.draftMax}) لتفادي ظهور «{publishConfirm.highestRecorded} من {publishConfirm.currentMax}».
+                  </div>
+                ) : null}
+              </div>
+            )}
+
+            <div style={{marginBottom:'1.2rem'}}>
+              <label style={{display:'block',fontSize:'0.85rem',fontWeight:800,color:'var(--text-muted)',marginBottom:'8px'}}>
+                الدرجة العظمى لـ «{publishConfirm.label}» (من كام):
+              </label>
+              <div style={{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap'}}>
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  autoFocus
+                  className="input-field"
+                  value={publishConfirm.draftMax}
+                  onChange={e => setPublishConfirm(prev => ({ ...prev, draftMax: e.target.value }))}
+                  style={{width:'95px',textAlign:'center',fontWeight:900,fontSize:'1.15rem',padding:'8px'}}
+                />
+                <div style={{display:'flex',gap:'6px',flexWrap:'wrap'}}>
+                  {[5, 10, 15, 20, 25, 30].map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setPublishConfirm(prev => ({ ...prev, draftMax: preset }))}
+                      style={{
+                        padding: '6px 11px',
+                        borderRadius: '8px',
+                        fontSize: '0.84rem',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        border: Number(publishConfirm.draftMax) === preset ? '1.5px solid var(--success)' : '1px solid var(--border)',
+                        background: Number(publishConfirm.draftMax) === preset ? 'rgba(16, 185, 129, 0.18)' : 'var(--bg)',
+                        color: Number(publishConfirm.draftMax) === preset ? 'var(--success)' : 'var(--text-muted)'
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div style={{display:'flex',gap:'10px',justifyContent:'flex-end',borderTop:'1px solid var(--border)',paddingTop:'1rem'}}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={publishingColumn}
+                onClick={() => setPublishConfirm(null)}
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={publishingColumn}
+                onClick={handleConfirmPublishColumn}
+                style={{background:'var(--success)',fontWeight:800,display:'inline-flex',alignItems:'center',gap:'8px'}}
+              >
+                <Eye size={17} /> {publishingColumn ? 'جاري الحفظ...' : `تأكيد (من ${publishConfirm.draftMax || 1}) وإظهارها للطلاب`}
               </button>
             </div>
           </div>
