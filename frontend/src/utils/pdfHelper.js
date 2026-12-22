@@ -1252,6 +1252,202 @@ export async function printWeekAttendancePDF(options = {}) {
   }
 }
 
+/**
+ * Generates a high-resolution Landscape A4 PDF matrix containing ALL weeks (1..totalWeeks)
+ * for all selected students in a subject (sections or lectures), including Midterm/Holiday badges
+ * and attendance/absence summary totals.
+ */
+export async function printAllWeeksAttendancePDF({
+  subject,
+  subjectName,
+  yearLevel,
+  sectionName,
+  instructorName,
+  attendanceType = 'section',
+  totalWeeks = 12,
+  students = [],
+  allRecordsMap = {}, // { [student_id]: { [weekNum]: 'present'|'absent'|'late'|'excused' } }
+  getStudentSubSection,
+  getStudentLectureGroup,
+  filename,
+  onProgress
+}) {
+  const safeSubName = escapeHtml(subjectName || 'المادة');
+  const safeYear = escapeHtml(yearLevel || '');
+  const safeSection = escapeHtml(sectionName || 'كافة السكاشن');
+  const safeInst = escapeHtml(instructorName || '');
+  const typeLabel = attendanceType === 'lecture' ? 'المحاضرات' : 'السكاشن';
+  const finalFilename = filename || `Attendance_AllWeeks_${subjectName || 'Subject'}.pdf`;
+
+  const todayDisplay = new Date().toLocaleDateString('ar-EG', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric'
+  });
+
+  const weeksArr = Array.from({ length: totalWeeks }, (_, i) => i + 1);
+  const specialWeeksMap = {};
+  weeksArr.forEach(w => {
+    const sp = getSubjectWeekStatus(subject, w, attendanceType);
+    if (sp) specialWeeksMap[w] = sp;
+  });
+
+  const ROWS_PER_PAGE = 18;
+  const totalPages = Math.max(1, Math.ceil(students.length / ROWS_PER_PAGE));
+
+  const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pdfWidth = pdf.internal.pageSize.getWidth();
+  const pdfHeight = pdf.internal.pageSize.getHeight();
+
+  for (let p = 0; p < totalPages; p++) {
+    if (typeof onProgress === 'function') {
+      onProgress(p + 1, totalPages);
+    }
+
+    const pageStudents = students.slice(p * ROWS_PER_PAGE, (p + 1) * ROWS_PER_PAGE);
+
+    const headerCols = weeksArr.map(w => {
+      const sp = specialWeeksMap[w];
+      return `<th style="padding:5px 2px;font-size:10px;text-align:center;border:1px solid #cbd5e1;background:${sp ? sp.pdfBg : '#1e293b'};color:${sp ? sp.pdfColor : '#ffffff'};white-space:nowrap;">
+        ${attendanceType === 'lecture' ? 'م' : 'أ'}${w}
+        ${sp ? `<div style="font-size:8px;font-weight:700;">${escapeHtml(sp.label)}</div>` : ''}
+      </th>`;
+    }).join('');
+
+    const bodyRows = pageStudents.map((stu, idx) => {
+      const globalIdx = p * ROWS_PER_PAGE + idx + 1;
+      const stuRecs = allRecordsMap[stu.user_id] || {};
+      let presentCnt = 0;
+      let absentCnt = 0;
+
+      const weekCells = weeksArr.map(w => {
+        const st = stuRecs[w];
+        const sp = specialWeeksMap[w];
+        if (st === 'present') {
+          presentCnt++;
+          return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;background:#ecfdf5;color:#059669;font-weight:800;font-size:11px;">✓</td>`;
+        }
+        if (st === 'absent') {
+          absentCnt++;
+          return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;background:#fef2f2;color:#dc2626;font-weight:800;font-size:11px;">✗</td>`;
+        }
+        if (st === 'late') {
+          presentCnt++;
+          return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;background:#fffbeb;color:#d97706;font-weight:800;font-size:10px;">تأخير</td>`;
+        }
+        if (st === 'excused') {
+          presentCnt++;
+          return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;background:#eff6ff;color:#2563eb;font-weight:800;font-size:10px;">عذر</td>`;
+        }
+        if (sp) {
+          return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;background:${sp.pdfBg};color:${sp.pdfColor};font-weight:700;font-size:9px;">—</td>`;
+        }
+        return `<td style="padding:4px 2px;text-align:center;border:1px solid #cbd5e1;color:#94a3b8;font-size:10px;">—</td>`;
+      }).join('');
+
+      const secOrGrp = attendanceType === 'lecture'
+        ? (typeof getStudentLectureGroup === 'function' ? getStudentLectureGroup(stu) : '')
+        : (typeof getStudentSubSection === 'function' ? getStudentSubSection(stu) : '');
+
+      return `
+        <tr style="background:${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
+          <td style="padding:5px 4px;text-align:center;border:1px solid #cbd5e1;font-weight:700;font-size:10px;color:#475569;">${globalIdx}</td>
+          <td style="padding:5px 6px;text-align:center;border:1px solid #cbd5e1;font-weight:700;font-size:10px;font-family:monospace;color:#0f172a;">${escapeHtml(stu.user_id)}</td>
+          <td style="padding:5px 8px;text-align:right;border:1px solid #cbd5e1;font-weight:700;font-size:11px;color:#0f172a;max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${formatStudentNameForPdf(stu.name)}</td>
+          <td style="padding:5px 4px;text-align:center;border:1px solid #cbd5e1;font-weight:700;font-size:10px;color:#334155;">${escapeHtml(secOrGrp)}</td>
+          ${weekCells}
+          <td style="padding:5px 4px;text-align:center;border:1px solid #cbd5e1;background:#ecfdf5;color:#059669;font-weight:900;font-size:11px;">${presentCnt}</td>
+          <td style="padding:5px 4px;text-align:center;border:1px solid #cbd5e1;background:#fef2f2;color:#dc2626;font-weight:900;font-size:11px;">${absentCnt}</td>
+        </tr>
+      `;
+    }).join('');
+
+    const pageContainer = document.createElement('div');
+    pageContainer.style.cssText = `
+      position: fixed; left: -99999px; top: 0;
+      width: 1122px; min-height: 794px;
+      background: #ffffff; color: #0f172a;
+      font-family: 'Cairo', sans-serif; direction: rtl;
+      padding: 24px 28px; box-sizing: border-box;
+      display: flex; flex-direction: column; justify-content: space-between;
+    `;
+
+    pageContainer.innerHTML = DOMPurify.sanitize(`
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2.5px solid #4f46e5;padding-bottom:10px;margin-bottom:14px;">
+          <div>
+            <div style="font-size:20px;font-weight:900;color:#1e1b4b;">كشف الغياب الشامل لجميع الأسابيع (${typeLabel})</div>
+            <div style="font-size:13px;font-weight:700;color:#4f46e5;margin-top:2px;">المادة: ${safeSubName} ${safeYear ? `— الفرقة ${safeYear}` : ''}</div>
+          </div>
+          <div style="text-align:left;font-size:11px;color:#475569;line-height:1.7;">
+            <div><strong>${attendanceType === 'lecture' ? 'المجموعة' : 'السكشن'}:</strong> ${safeSection}</div>
+            <div><strong>المعيد / الأستاذ:</strong> ${safeInst}</div>
+            <div><strong>تاريخ الطباعة:</strong> ${todayDisplay}</div>
+          </div>
+        </div>
+
+        <table style="width:100%;border-collapse:collapse;table-layout:auto;">
+          <thead>
+            <tr>
+              <th style="padding:6px 4px;font-size:10px;border:1px solid #cbd5e1;background:#1e293b;color:#fff;">م</th>
+              <th style="padding:6px 6px;font-size:10px;border:1px solid #cbd5e1;background:#1e293b;color:#fff;">الرقم الأكاديمي</th>
+              <th style="padding:6px 8px;font-size:10px;border:1px solid #cbd5e1;background:#1e293b;color:#fff;text-align:right;">اسم الطالب</th>
+              <th style="padding:6px 4px;font-size:10px;border:1px solid #cbd5e1;background:#1e293b;color:#fff;">${attendanceType === 'lecture' ? 'المجموعة' : 'السكشن'}</th>
+              ${headerCols}
+              <th style="padding:6px 4px;font-size:10px;border:1px solid #cbd5e1;background:#059669;color:#fff;">حضور</th>
+              <th style="padding:6px 4px;font-size:10px;border:1px solid #cbd5e1;background:#dc2626;color:#fff;">غياب</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${bodyRows}
+          </tbody>
+        </table>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #e2e8f0;padding-top:8px;margin-top:12px;font-size:10px;color:#64748b;">
+        <div>Gradely Academic Attendance System — إجمالي الطلاب: ${students.length}</div>
+        <div>✓ حاضر | ✗ غائب | صفحة ${p + 1} من ${totalPages}</div>
+      </div>
+    `);
+
+    document.body.appendChild(pageContainer);
+    await new Promise(r => setTimeout(r, 120));
+
+    const canvas = await html2canvas(pageContainer, {
+      scale: 2,
+      useCORS: true,
+      logging: false,
+      backgroundColor: '#ffffff',
+      windowWidth: 1122,
+      windowHeight: 794
+    });
+
+    if (p > 0) pdf.addPage();
+    const imgData = canvas.toDataURL('image/jpeg', 0.94);
+    pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
+    document.body.removeChild(pageContainer);
+  }
+
+  const blob = pdf.output('blob');
+  const blobUrl = URL.createObjectURL(blob);
+
+  try {
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = finalFilename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try { document.body.removeChild(a); } catch (e) {}
+    }, 3000);
+  } catch {
+    pdf.save(finalFilename);
+  }
+
+  return { success: true, blob, blobUrl, filename: finalFilename };
+}
+
 
 
 

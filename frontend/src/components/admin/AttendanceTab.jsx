@@ -10,7 +10,7 @@ import {
   WifiOff, Wifi, RefreshCw, Printer, Layers
 } from 'lucide-react';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
-import { printWeekAttendancePDF } from '../../utils/pdfHelper';
+import { printWeekAttendancePDF, printAllWeeksAttendancePDF } from '../../utils/pdfHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
 import {
   WEEK_STATUS_PRESETS,
@@ -82,9 +82,10 @@ export default function AttendanceTab({ user }) {
   const [syncingOffline, setSyncingOffline] = useState(false);
   const [offlineNotice, setOfflineNotice] = useState('');
 
-  // Custom Export Modal State (.txt / .xlsx)
+  // Custom Export Modal State (.txt / .xlsx / .pdf)
   const [showExportModal, setShowExportModal] = useState(false);
-  const [exportFormat, setExportFormat] = useState('txt'); // 'txt' or 'xlsx'
+  const [exportWeekScope, setExportWeekScope] = useState('current'); // 'current' | 'all'
+  const [exportFormat, setExportFormat] = useState('xlsx'); // 'txt' | 'xlsx' | 'pdf'
   const [exportFilter, setExportFilter] = useState('all'); // 'all', 'present', 'absent', 'excused', 'late'
   const [exportExtraStudents, setExportExtraStudents] = useState([]);
   const [extraStudentSearch, setExtraStudentSearch] = useState('');
@@ -1553,12 +1554,207 @@ export default function AttendanceTab({ user }) {
     setExportExtraStudents(prev => prev.map(s => s.user_id === userId ? { ...s, status } : s));
   };
 
-  // ADVANCED CUSTOM EXPORT (.TXT or .XLSX) BASED ON SELECTION
+  // ADVANCED CUSTOM EXPORT (.TXT, .XLSX, or .PDF) — SUPPORTS BOTH SINGLE WEEK AND ALL WEEKS
   const handleExecuteCustomExport = async () => {
     setShowExportModal(false);
     const subName = currentSub ? currentSub.name : 'Subject';
     const yr = currentSub ? normalizeYear(currentSub.year_level) : '';
     const secName = selectedSection !== 'all' ? selectedSection : 'All';
+    const totalWeeks = currentSub?.total_weeks || 12;
+
+    // ─── ALL WEEKS MULTI-WEEK MATRIX EXPORT ───────────────────────────────────
+    if (exportWeekScope === 'all') {
+      try {
+        setMessage('⏳ جاري تجميع سجلات الغياب لجميع الأسابيع...');
+        let targetAllStudents = baseEnrolledStudents;
+        if (attendanceType === 'lecture' && selectedGroup !== 'all') {
+          targetAllStudents = targetAllStudents.filter(s => getStudentLectureGroup(s, selectedSubject, allSystemSubjects) === selectedGroup);
+        }
+
+        const sortedAllStudents = sortStudentsStandard(
+          targetAllStudents,
+          selectedSubject,
+          allSystemSubjects,
+          { groupByLecture: attendanceType === 'lecture' }
+        );
+
+        // Fetch all attendance rows for this subject across all weeks
+        let rawRows = [];
+        try {
+          const { data: attRows, error: attErr } = await supabase
+            .from('attendance')
+            .select('student_id, week_number, status, excuse_reason')
+            .eq('subject_id', selectedSubject);
+
+          if (!attErr && Array.isArray(attRows) && attRows.length > 0) {
+            rawRows = attRows;
+          } else {
+            const { attendance: backupAtt } = await getBackupAttendanceAndGrades();
+            rawRows = (backupAtt || []).filter(r => r.subject_id === selectedSubject);
+          }
+        } catch {
+          try {
+            const { attendance: backupAtt } = await getBackupAttendanceAndGrades();
+            rawRows = (backupAtt || []).filter(r => r.subject_id === selectedSubject);
+          } catch {}
+        }
+
+        // Build map: { [student_id]: { [weekNum 1..totalWeeks]: normalizedStatus } }
+        const allRecordsMap = {};
+        rawRows.forEach(r => {
+          const wNum = Number(r.week_number);
+          if (attendanceType === 'lecture') {
+            if (wNum <= 100) return;
+            const logicalW = wNum - 100;
+            if (!allRecordsMap[r.student_id]) allRecordsMap[r.student_id] = {};
+            allRecordsMap[r.student_id][logicalW] = r.status;
+          } else {
+            if (wNum > 50) return;
+            if (!allRecordsMap[r.student_id]) allRecordsMap[r.student_id] = {};
+            allRecordsMap[r.student_id][wNum] = r.status;
+          }
+        });
+
+        // Merge currently loaded week in memory so unsaved/latest clicks are reflected immediately
+        sortedAllStudents.forEach(s => {
+          const curSt = attendanceRecords[s.user_id];
+          if (curSt && curSt !== 'unrecorded') {
+            if (!allRecordsMap[s.user_id]) allRecordsMap[s.user_id] = {};
+            allRecordsMap[s.user_id][week] = curSt;
+          }
+        });
+
+        const modeTag = attendanceType === 'lecture' ? 'Lectures' : 'Sections';
+        const allFilename = `Attendance_AllWeeks_${subName}_${secName}_${modeTag}_${getTodayDateStr()}`;
+
+        if (exportFormat === 'xlsx') {
+          const excelRows = sortedAllStudents.map((s, idx) => {
+            const stuRecs = allRecordsMap[s.user_id] || {};
+            const rowObj = {
+              'م': idx + 1,
+              'الرقم الأكاديمي': s.user_id,
+              'اسم الطالب': s.name,
+              'الفرقة': normalizeYear(s.year_level),
+              [attendanceType === 'lecture' ? 'المجموعة' : 'السكشن']: attendanceType === 'lecture'
+                ? getStudentLectureGroup(s, selectedSubject, allSystemSubjects)
+                : getStudentSubSection(s, selectedSubject)
+            };
+
+            let presentCnt = 0;
+            let absentCnt = 0;
+            let recordedCnt = 0;
+
+            for (let w = 1; w <= totalWeeks; w++) {
+              const st = stuRecs[w];
+              const sp = getSubjectWeekStatus(currentSub, w, attendanceType);
+              const colKey = attendanceType === 'lecture' ? `محاضرة ${w}` : `أسبوع ${w}`;
+              if (st === 'present') {
+                rowObj[colKey] = 'حاضر ✓';
+                presentCnt++;
+                recordedCnt++;
+              } else if (st === 'absent') {
+                rowObj[colKey] = 'غائب ✗';
+                absentCnt++;
+                recordedCnt++;
+              } else if (st === 'late') {
+                rowObj[colKey] = 'تأخير';
+                presentCnt++;
+                recordedCnt++;
+              } else if (st === 'excused') {
+                rowObj[colKey] = 'عذر';
+                presentCnt++;
+                recordedCnt++;
+              } else if (sp) {
+                rowObj[colKey] = sp.label;
+              } else {
+                rowObj[colKey] = '—';
+              }
+            }
+
+            rowObj['إجمالي الحضور'] = presentCnt;
+            rowObj['إجمالي الغياب'] = absentCnt;
+            rowObj['نسبة الحضور'] = recordedCnt > 0 ? `${Math.round((presentCnt / recordedCnt) * 100)}%` : '—';
+            return rowObj;
+          });
+
+          await exportExcelFile(excelRows, `${allFilename}.xlsx`);
+          setMessage(`✅ تم تصدير شيت إكسيل شامل لجميع الأسابيع (1 إلى ${totalWeeks}) لـ ${sortedAllStudents.length} طالب بنجاح!`);
+          setTimeout(() => setMessage(''), 4500);
+          return;
+        }
+
+        if (exportFormat === 'pdf') {
+          const activeInst = attendanceType === 'lecture'
+            ? (currentSub?.instructor_name || 'أستاذ المادة')
+            : (getSectionInstructorName(selectedSubject, selectedSection) || currentSub?.instructor_name || 'معيد المادة');
+          const resolvedGroupName = attendanceType === 'lecture'
+            ? (selectedGroup !== 'all' ? selectedGroup : 'A / B')
+            : (secName !== 'All' ? secName : 'كافة السكاشن');
+
+          setPdfExportLoading(true);
+          setPdfProgressText('جاري تجهيز كشف جميع الأسابيع (PDF)...');
+          try {
+            const result = await printAllWeeksAttendancePDF({
+              subject: currentSub,
+              subjectName: subName,
+              yearLevel: yr,
+              sectionName: resolvedGroupName,
+              instructorName: activeInst,
+              attendanceType,
+              totalWeeks,
+              students: sortedAllStudents,
+              allRecordsMap,
+              getStudentSubSection: (s) => getStudentSubSection(s, selectedSubject),
+              getStudentLectureGroup: (s) => getStudentLectureGroup(s, selectedSubject, allSystemSubjects),
+              filename: `${allFilename}.pdf`,
+              onProgress: (cur, tot) => setPdfProgressText(`جاري تجهيز صفحة ${cur} من ${tot}...`)
+            });
+            if (result && result.blobUrl) {
+              setDownloadedPdfInfo(result);
+              setMessage(`✅ تم تنزيل كشف جميع الأسابيع (PDF) بنجاح!`);
+              setTimeout(() => setMessage(''), 4500);
+            }
+          } finally {
+            setPdfExportLoading(false);
+            setPdfProgressText('');
+          }
+          return;
+        }
+
+        // TXT format for all weeks: clean summary per student
+        const lines = sortedAllStudents.map(s => {
+          const stuRecs = allRecordsMap[s.user_id] || {};
+          let p = 0;
+          let a = 0;
+          const absentWeeks = [];
+          for (let w = 1; w <= totalWeeks; w++) {
+            const st = stuRecs[w];
+            if (st === 'present' || st === 'late' || st === 'excused') p++;
+            else if (st === 'absent') { a++; absentWeeks.push(`أ${w}`); }
+          }
+          return `${s.user_id} | ${s.name} | حضور: ${p} | غياب: ${a}${absentWeeks.length ? ` (${absentWeeks.join(', ')})` : ''}`;
+        });
+        const blob = new Blob([lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const aEl = document.createElement('a');
+        aEl.href = url;
+        aEl.download = `${allFilename}.txt`;
+        document.body.appendChild(aEl);
+        aEl.click();
+        document.body.removeChild(aEl);
+        URL.revokeObjectURL(url);
+        setMessage(`✅ تم تصدير ملخص جميع الأسابيع (.txt) بنجاح!`);
+        setTimeout(() => setMessage(''), 4000);
+        return;
+      } catch (err) {
+        console.error('All weeks export error:', err);
+        setMessage('❌ حدث خطأ أثناء تصدير جميع الأسابيع. يرجى المحاولة مرة أخرى.');
+        setTimeout(() => setMessage(''), 4000);
+        return;
+      }
+    }
+
+    // ─── SINGLE WEEK EXPORT (EXISTING BEHAVIOR) ───────────────────────────────
     const filename = `Attendance_${subName}_${secName}_Week${week}_${exportFilter}_${sessionDate}`;
 
     const isRecordedStatus = (st) => {
@@ -2290,9 +2486,9 @@ export default function AttendanceTab({ user }) {
             onClick={handleOpenExportModal} 
             disabled={!selectedSubject || displayedEnrolledStudents.length === 0}
             style={{background:'var(--primary)',display:'flex',alignItems:'center',gap:'8px',padding:'9px 16px',fontSize:'0.9rem'}}
-            title="تصدير كشف الحضور أو الغياب كملف TXT أو Excel"
+            title="تصدير كشف الحضور والغياب لأسبوع واحد أو لجميع الأسابيع (Excel / PDF / TXT)"
           >
-            <Download size={18} /> تصدير كشف الأسبوع (.txt / Excel / PDF)
+            <Download size={18} /> تصدير كشف الغياب (.txt / Excel / PDF)
           </button>
           {attendanceType === 'lecture' && (
             <button
@@ -3463,8 +3659,56 @@ export default function AttendanceTab({ user }) {
             </div>
 
             <div style={{display:'flex',flexDirection:'column',gap:'1.2rem'}}>
+              {/* Step 0: Week Scope (Single Week vs All Weeks) */}
               <div>
-                <label style={{display:'block',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>1. صيغة ونوع الملف:</label>
+                <label style={{display:'block',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>1. نطاق الأسابيع المطلوب تصديرها:</label>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(2, 1fr)',gap:'10px'}}>
+                  <button
+                    type="button"
+                    onClick={() => setExportWeekScope('all')}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      cursor: 'pointer',
+                      textAlign: 'right',
+                      background: exportWeekScope === 'all' ? 'rgba(16, 185, 129, 0.14)' : 'var(--bg)',
+                      border: exportWeekScope === 'all' ? '1.5px solid var(--success)' : '1px solid var(--border)',
+                      color: 'var(--text-main)'
+                    }}
+                  >
+                    <div style={{fontWeight:800,fontSize:'0.9rem',color: exportWeekScope === 'all' ? 'var(--success)' : 'var(--text-main)'}}>
+                      📊 جميع الأسابيع (1 – {currentSub?.total_weeks || 12})
+                    </div>
+                    <div style={{fontSize:'0.74rem',color:'var(--text-muted)',marginTop:'2px'}}>
+                      كشف شامل بكل الأسابيع + إجمالي الحضور والغياب
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExportWeekScope('current')}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      cursor: 'pointer',
+                      textAlign: 'right',
+                      background: exportWeekScope === 'current' ? 'rgba(79, 70, 229, 0.15)' : 'var(--bg)',
+                      border: exportWeekScope === 'current' ? '1.5px solid var(--primary)' : '1px solid var(--border)',
+                      color: 'var(--text-main)'
+                    }}
+                  >
+                    <div style={{fontWeight:800,fontSize:'0.9rem',color: exportWeekScope === 'current' ? 'var(--primary-hover)' : 'var(--text-main)'}}>
+                      📅 الأسبوع الحالي فقط (أسبوع {week})
+                    </div>
+                    <div style={{fontSize:'0.74rem',color:'var(--text-muted)',marginTop:'2px'}}>
+                      كشف تفصيلي لأسبوع واحد فقط مع التصفية
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label style={{display:'block',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>2. صيغة ونوع الملف:</label>
                 <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(130px, 1fr))',gap:'10px'}}>
                   <label style={{
                     display:'flex',alignItems:'center',gap:'8px',padding:'10px',borderRadius:'8px',cursor:'pointer',
@@ -3498,21 +3742,23 @@ export default function AttendanceTab({ user }) {
                 </div>
               </div>
 
-              <div>
-                <label style={{display:'block',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>2. الطلاب المطلوب تصديرهم:</label>
-                <select className="input-field" value={exportFilter} onChange={e => setExportFilter(e.target.value)} style={{width:'100%',padding:'10px',fontWeight:700}}>
-                  <option value="all">📋 الكشف الكامل (يتضمن من لم يرصد)</option>
-                  <option value="recorded">🎯 المرصودون فقط (حاضر + غائب + عذر — استبعاد غير المرصودين) ({countPresent + countAbsent + countLate + countExcused} طالب)</option>
-                  <option value="present">🟢 الحاضرون فقط ({countPresent} طالب)</option>
-                  <option value="absent">🔴 الغائبون فقط ({countAbsent} طالب)</option>
-                  <option value="late">🟡 المتأخرون فقط ({countLate} طالب)</option>
-                  <option value="excused">🔵 أصحاب الأعذار فقط ({countExcused} طالب)</option>
-                </select>
-              </div>
+              {exportWeekScope === 'current' ? (
+                <>
+                  <div>
+                    <label style={{display:'block',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>3. الطلاب المطلوب تصديرهم:</label>
+                    <select className="input-field" value={exportFilter} onChange={e => setExportFilter(e.target.value)} style={{width:'100%',padding:'10px',fontWeight:700}}>
+                      <option value="all">📋 الكشف الكامل (يتضمن من لم يرصد)</option>
+                      <option value="recorded">🎯 المرصودون فقط (حاضر + غائب + عذر — استبعاد غير المرصودين) ({countPresent + countAbsent + countLate + countExcused} طالب)</option>
+                      <option value="present">🟢 الحاضرون فقط ({countPresent} طالب)</option>
+                      <option value="absent">🔴 الغائبون فقط ({countAbsent} طالب)</option>
+                      <option value="late">🟡 المتأخرون فقط ({countLate} طالب)</option>
+                      <option value="excused">🔵 أصحاب الأعذار فقط ({countExcused} طالب)</option>
+                    </select>
+                  </div>
 
-              <div style={{borderTop:'1px solid var(--border)',paddingTop:'1rem'}}>
-                <label style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>
-                  <span>3. إضافة طالب من مجموعة أخرى لهذا الكشف (اختياري):</span>
+                  <div style={{borderTop:'1px solid var(--border)',paddingTop:'1rem'}}>
+                    <label style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'6px',fontSize:'0.9rem',fontWeight:700}}>
+                      <span>4. إضافة طالب من مجموعة أخرى لهذا الكشف (اختياري):</span>
                   {exportExtraStudents.length > 0 && (
                     <span className="badge" style={{background:'rgba(16, 185, 129, 0.15)',color:'var(--success)',fontSize:'0.75rem'}}>
                       تمت إضافة {exportExtraStudents.length} طالب
@@ -3635,10 +3881,29 @@ export default function AttendanceTab({ user }) {
                   </div>
                 )}
               </div>
+                </>
+              ) : (
+                <div style={{
+                  background: 'rgba(16, 185, 129, 0.08)',
+                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  borderRadius: '10px',
+                  padding: '12px 14px',
+                  fontSize: '0.84rem',
+                  color: 'var(--text-main)',
+                  lineHeight: 1.6
+                }}>
+                  <div style={{fontWeight:800,color:'var(--success)',marginBottom:'4px'}}>
+                    📊 محتويات كشف جميع الأسابيع (من أسبوع 1 إلى أسبوع {currentSub?.total_weeks || 12}):
+                  </div>
+                  <div style={{color:'var(--text-muted)'}}>
+                    سيتم تصدير جدول كامل يضم كل الطلاب المعروضين ({displayedEnrolledStudents.length} طالب) مع عمود لكل أسبوع (بما في ذلك أسابيع الميدتيرم والإجازات)، بالإضافة إلى أعمدة <strong>إجمالي الحضور</strong> و<strong>إجمالي الغياب</strong> و<strong>نسبة الحضور</strong>.
+                  </div>
+                </div>
+              )}
 
               <div style={{display:'flex',gap:'10px',marginTop:'0.5rem'}}>
                 <button className="btn-primary" onClick={handleExecuteCustomExport} style={{flex:1,padding:'10px',display:'flex',alignItems:'center',justifyContent:'center',gap:'8px'}}>
-                  <Download size={18} /> تحميل الملف الآن
+                  <Download size={18} /> {exportWeekScope === 'all' ? 'تحميل كشف جميع الأسابيع الآن' : 'تحميل الملف الآن'}
                 </button>
                 <button className="btn-secondary" onClick={() => setShowExportModal(false)}>
                   إلغاء
