@@ -164,22 +164,59 @@ export function getExcelColLetter(colNum) {
   return letter;
 }
 
-export async function exportExcelFile(data, fileName) {
+/**
+ * Populates an ExcelJS worksheet with professional RTL styling:
+ * - Frozen dark-navy header row with bold white text
+ * - Alternating zebra row colors (#FFFFFF / #F1F5F9) for zero row confusion
+ * - Crisp slate borders around every cell
+ * - Smart auto-fitted column widths so no Arabic/English text is cut off
+ * - Support for live Excel formulas ({ formula, result, numFmt }) and real Numbers
+ */
+function populateStyledWorksheet(worksheet, data) {
   if (!data || data.length === 0) return;
 
-  const workbook = new ExcelJS.Workbook();
-  const worksheet = workbook.addWorksheet('Sheet1');
+  worksheet.views = [{ rightToLeft: true, state: 'frozen', ySplit: 1 }];
 
   const colKeys = Object.keys(data[0]);
-  worksheet.columns = colKeys.map(key => ({
-    header: key,
-    key: key,
-    width: Math.max(key.length + 5, 15)
-  }));
+  const thinBorder = {
+    top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+  };
+  const headerBorder = {
+    top: { style: 'thin', color: { argb: 'FF0F172A' } },
+    bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+    left: { style: 'thin', color: { argb: 'FF334155' } },
+    right: { style: 'thin', color: { argb: 'FF334155' } }
+  };
 
-  worksheet.getRow(1).font = { bold: true };
+  // Compute smart auto-fit width per column
+  worksheet.columns = colKeys.map(key => {
+    let maxLen = String(key).length;
+    for (let i = 0; i < data.length; i++) {
+      const raw = data[i][key];
+      const displayVal = (raw && typeof raw === 'object' && 'result' in raw) ? raw.result : raw;
+      const len = displayVal === null || displayVal === undefined ? 0 : String(displayVal).length;
+      if (len > maxLen) maxLen = len;
+    }
+    const isNameCol = /name|الاسم|اسم الطالب/i.test(key);
+    const width = Math.min(Math.max(maxLen + (isNameCol ? 6 : 4), isNameCol ? 26 : 11), 40);
+    return { header: key, key, width };
+  });
 
-  data.forEach(item => {
+  // Style Header Row (Row 1)
+  const headerRow = worksheet.getRow(1);
+  headerRow.height = 28;
+  headerRow.eachCell({ includeEmpty: true }, (cell) => {
+    cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = headerBorder;
+  });
+
+  // Populate & Style Data Rows with Zebra Striping + Crisp Borders
+  data.forEach((item, idx) => {
     const rowValues = {};
     const numFmtByKey = {};
     colKeys.forEach(key => {
@@ -191,12 +228,37 @@ export async function exportExcelFile(data, fileName) {
         rowValues[key] = formatExcelCellValue(raw);
       }
     });
+
     const addedRow = worksheet.addRow(rowValues);
-    Object.entries(numFmtByKey).forEach(([key, fmt]) => {
-      const cell = addedRow.getCell(key);
-      if (cell) cell.numFmt = fmt;
+    addedRow.height = 22;
+
+    const isZebra = idx % 2 === 1;
+    const rowBgArgb = isZebra ? 'FFF1F5F9' : 'FFFFFFFF';
+
+    colKeys.forEach((key, cIdx) => {
+      const cell = addedRow.getCell(cIdx + 1);
+      if (!cell) return;
+      const isNameCol = /name|الاسم|اسم الطالب/i.test(key);
+      cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF0F172A' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBgArgb } };
+      cell.alignment = {
+        horizontal: isNameCol ? 'right' : 'center',
+        vertical: 'middle'
+      };
+      cell.border = thinBorder;
+      if (numFmtByKey[key]) {
+        cell.numFmt = numFmtByKey[key];
+      }
     });
   });
+}
+
+export async function exportExcelFile(data, fileName) {
+  if (!data || data.length === 0) return;
+
+  const workbook = new ExcelJS.Workbook();
+  const worksheet = workbook.addWorksheet('Sheet1');
+  populateStyledWorksheet(worksheet, data);
 
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
@@ -225,26 +287,8 @@ export async function exportMultiSheetExcelFile(sheets, fileName) {
   sheets.forEach(({ name, data }) => {
     const sheetName = name.slice(0, 31).replace(/[*?:/\\[\]]/g, '_');
     const worksheet = workbook.addWorksheet(sheetName);
-
     if (data && data.length > 0) {
-      const colKeys = Object.keys(data[0]);
-      worksheet.columns = colKeys.map(key => ({
-        header: key,
-        key: key,
-        width: Math.max(key.length + 5, 15)
-      }));
-
-      worksheet.getRow(1).font = { bold: true };
-
-      data.forEach(item => {
-        const rowValues = {};
-        colKeys.forEach(key => {
-          const val = item[key];
-          const strVal = val === null || val === undefined ? '' : String(val);
-          rowValues[key] = sanitizeCell(strVal);
-        });
-        worksheet.addRow(rowValues);
-      });
+      populateStyledWorksheet(worksheet, data);
     } else {
       worksheet.addRow(['لا توجد بيانات مسجلة']);
     }
