@@ -2,9 +2,10 @@ import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../supabaseClient';
 import { exportExcelFile, parseExcelFile, resolveStudentSubSection, sortStudentsStandard, normalizeSubjectNameForMatch } from '../../utils/excelHelper';
 import { cacheManager, isSuperUser } from '../../utils/dataCache';
-import { Download, Upload, Save, Users, Filter, BookOpen, AlertCircle, Plus, X, Check, Eye, EyeOff, Bell, Send, Search, RotateCcw, AlertTriangle, FileSpreadsheet, Lock, Unlock } from 'lucide-react';
+import { Download, Upload, Save, Users, Filter, BookOpen, AlertCircle, Plus, X, Check, Eye, EyeOff, Bell, Send, Search, RotateCcw, AlertTriangle, FileSpreadsheet, Lock, Unlock, Calculator } from 'lucide-react';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
+import { getSubjectWeekStatus } from '../../utils/weekStatusHelper';
 import { 
   parseGradeConfigs, 
   getSubjectVisibility, 
@@ -52,6 +53,17 @@ export default function GradesTab({ user }) {
   // Pre-Publish Max Score Confirmation Modal (when turning a column visible for students)
   const [publishConfirm, setPublishConfirm] = useState(null); // { colKey, scoreKey, label, highestRecorded, draftMax }
   const [publishingColumn, setPublishingColumn] = useState(false);
+
+  // Automatic Attendance-to-Grade Calculator Modal State
+  const [showAttCalcModal, setShowAttCalcModal] = useState(false);
+  const [attCalcLoading, setAttCalcLoading] = useState(false);
+  const [attCalcApplying, setAttCalcApplying] = useState(false);
+  const [attCalcRawRows, setAttCalcRawRows] = useState([]);
+  const [attCalcSource, setAttCalcSource] = useState('section'); // 'section' | 'lecture' | 'both'
+  const [attCalcMaxScore, setAttCalcMaxScore] = useState(5);
+  const [attCalcTotalWeeks, setAttCalcTotalWeeks] = useState(10);
+  const [attCalcRounding, setAttCalcRounding] = useState('0.5'); // '0.5' | '0.25' | '1' | 'exact'
+  const [attCalcScope, setAttCalcScope] = useState('displayed'); // 'displayed' | 'all'
 
   // Grade visibility and max scores configuration state
   const [gradeConfigs, setGradeConfigs] = useState({
@@ -1357,6 +1369,278 @@ export default function GradesTab({ user }) {
     }
   };
 
+  // ─── Automatic Attendance-to-Grade Calculator ─────────────────────────────────
+  const normalizeAttStatusForCalc = (st) => {
+    if (!st) return 'unrecorded';
+    const s = String(st).toLowerCase().trim();
+    if (s === 'present' || s === 'حاضر' || s === 'حضور') return 'present';
+    if (s === 'late' || s === 'تأخير') return 'late';
+    if (s === 'excused' || s === 'عذر') return 'excused';
+    if (s === 'absent' || s === 'غائب' || s === 'غياب') return 'absent';
+    return 'unrecorded';
+  };
+
+  const applyAttendanceRounding = (rawVal, mode) => {
+    if (!Number.isFinite(rawVal) || rawVal <= 0) return 0;
+    if (mode === '0.5') return Math.round(rawVal * 2) / 2;
+    if (mode === '0.25') return Math.round(rawVal * 4) / 4;
+    if (mode === '1') return Math.round(rawVal);
+    return Math.round(rawVal * 100) / 100;
+  };
+
+  const handleOpenAttCalcModal = async () => {
+    if (!selectedSubject || !currentSub) return;
+    setShowAttCalcModal(true);
+    setAttCalcLoading(true);
+    setAttCalcSource('section');
+    setAttCalcScope(selectedSection !== 'all' ? 'displayed' : 'all');
+    setAttCalcMaxScore(currentSubMaxScores.attendance_score ?? 5);
+
+    try {
+      // Strictly fetch attendance rows ONLY for selectedSubject
+      let rows = [];
+      const { data: liveAtt, error: attErr } = await supabase
+        .from('attendance')
+        .select('student_id, subject_id, week_number, status')
+        .eq('subject_id', selectedSubject);
+
+      if (!attErr && Array.isArray(liveAtt) && liveAtt.length > 0) {
+        rows = liveAtt;
+      } else {
+        try {
+          const { attendance: backupAtt } = await getBackupAttendanceAndGrades();
+          rows = (backupAtt || []).filter(r => r.subject_id === selectedSubject);
+        } catch (_) {}
+      }
+
+      // Filter strictly to selectedSubject for absolute isolation
+      const subjectRows = rows.filter(r => String(r.subject_id) === String(selectedSubject));
+      setAttCalcRawRows(subjectRows);
+
+      // Auto-detect distinct recorded section weeks (ignoring special midterm/holiday weeks with no records)
+      const recordedSecWeeks = new Set();
+      subjectRows.forEach(r => {
+        const w = Number(r.week_number);
+        const st = normalizeAttStatusForCalc(r.status);
+        if (w >= 1 && w <= 50 && st !== 'unrecorded') {
+          recordedSecWeeks.add(w);
+        }
+      });
+
+      if (recordedSecWeeks.size > 0) {
+        setAttCalcTotalWeeks(recordedSecWeeks.size);
+      } else {
+        const totalW = currentSub.total_weeks || 12;
+        let specialCount = 0;
+        for (let w = 1; w <= totalW; w++) {
+          if (getSubjectWeekStatus(currentSub, w, 'section')) specialCount++;
+        }
+        setAttCalcTotalWeeks(Math.max(1, totalW - specialCount));
+      }
+    } catch (err) {
+      console.error('Load attendance for calculator error:', err);
+      setAttCalcRawRows([]);
+    } finally {
+      setAttCalcLoading(false);
+    }
+  };
+
+  const attCalcPreview = useMemo(() => {
+    if (!showAttCalcModal) return { rows: [], detectedWeeksCount: 0, perSessionValue: 0 };
+
+    const targetStudents = attCalcScope === 'displayed' ? displayedEnrolledStudents : enrolledStudents;
+    const targetIdsSet = new Set(targetStudents.map(s => String(s.user_id).trim()));
+
+    // Deduplicate by (student_id, week_number) so no week is ever double-counted
+    const perStudentWeekMap = new Map();
+    const distinctRecordedWeeks = new Set();
+
+    attCalcRawRows.forEach(r => {
+      if (String(r.subject_id) !== String(selectedSubject)) return;
+      const stuId = String(r.student_id || '').trim();
+      const wNum = Number(r.week_number);
+      const norm = normalizeAttStatusForCalc(r.status);
+      if (norm === 'unrecorded') return;
+
+      const isSectionRow = wNum >= 1 && wNum <= 50;
+      const isLectureRow = wNum > 100;
+      if (attCalcSource === 'section' && !isSectionRow) return;
+      if (attCalcSource === 'lecture' && !isLectureRow) return;
+      if (attCalcSource === 'both' && !isSectionRow && !isLectureRow) return;
+
+      if (targetIdsSet.has(stuId)) {
+        distinctRecordedWeeks.add(wNum);
+      }
+      if (!perStudentWeekMap.has(stuId)) {
+        perStudentWeekMap.set(stuId, new Map());
+      }
+      perStudentWeekMap.get(stuId).set(wNum, norm);
+    });
+
+    const maxScore = Math.max(0.5, parseFloat(attCalcMaxScore) || 5);
+    const totalWeeks = Math.max(1, parseFloat(attCalcTotalWeeks) || 1);
+    const perSessionValue = maxScore / totalWeeks;
+
+    const calculatedRows = targetStudents.map(stu => {
+      const stuId = String(stu.user_id).trim();
+      const weekMap = perStudentWeekMap.get(stuId) || new Map();
+
+      let presentCount = 0;
+      let lateCount = 0;
+      let excusedCount = 0;
+      let absentCount = 0;
+
+      weekMap.forEach((status) => {
+        if (status === 'present') presentCount++;
+        else if (status === 'late') lateCount++;
+        else if (status === 'excused') excusedCount++;
+        else if (status === 'absent') absentCount++;
+      });
+
+      // Exact scoring rule: Present = 1, Late = 1, Excused = 1, Absent = 0
+      const creditedSessions = presentCount + lateCount + excusedCount;
+      const rawScore = (creditedSessions / totalWeeks) * maxScore;
+      const roundedScore = applyAttendanceRounding(rawScore, attCalcRounding);
+      const finalScore = Math.min(maxScore, Math.max(0, roundedScore));
+
+      return {
+        student: stu,
+        stuId,
+        presentCount,
+        lateCount,
+        excusedCount,
+        absentCount,
+        creditedSessions,
+        finalScore
+      };
+    });
+
+    return {
+      rows: calculatedRows,
+      detectedWeeksCount: distinctRecordedWeeks.size,
+      perSessionValue
+    };
+  }, [
+    showAttCalcModal,
+    attCalcRawRows,
+    attCalcSource,
+    attCalcMaxScore,
+    attCalcTotalWeeks,
+    attCalcRounding,
+    attCalcScope,
+    displayedEnrolledStudents,
+    enrolledStudents,
+    selectedSubject
+  ]);
+
+  const handleApplyCalculatedAttendanceScores = async () => {
+    if (!selectedSubject || !currentSub || attCalcPreview.rows.length === 0) return;
+
+    setAttCalcApplying(true);
+    try {
+      const maxScore = Math.max(0.5, parseFloat(attCalcMaxScore) || 5);
+      const currentActiveCols = getActiveCustomColumns();
+      const sessionToken = getSessionToken();
+
+      const newGrades = { ...grades };
+      const rowsToUpsert = [];
+
+      attCalcPreview.rows.forEach(({ stuId, finalScore }) => {
+        const prev = newGrades[stuId] || {};
+        const updated = {
+          ...prev,
+          attendance_score: finalScore
+        };
+        newGrades[stuId] = updated;
+
+        const q1 = parseFloat(updated.quiz_1) || 0;
+        const q2 = parseFloat(updated.quiz_2) || 0;
+        const prj = parseFloat(updated.project) || 0;
+        const att = parseFloat(finalScore) || 0;
+        let totalScore = q1 + q2 + prj + att;
+        const customObj = {};
+        currentActiveCols.forEach(col => {
+          const val = parseFloat(updated[col.id]) || 0;
+          customObj[col.id] = val;
+          totalScore += val;
+        });
+
+        rowsToUpsert.push({
+          student_id: stuId,
+          subject_id: selectedSubject,
+          quiz_1: q1,
+          quiz_2: q2,
+          project: prj,
+          attendance_score: att,
+          final_grade: totalScore,
+          custom_grades: customObj
+        });
+      });
+
+      // 1. Save grades via high-speed save_bulk_grades RPC (with direct upsert fallback)
+      let saved = false;
+      let lastErr = null;
+      if (rowsToUpsert.length > 0) {
+        try {
+          const { error: rpcErr } = await supabase.rpc('save_bulk_grades', {
+            p_grades: rowsToUpsert,
+            p_session_token: sessionToken
+          });
+          if (!rpcErr) saved = true;
+          else lastErr = rpcErr;
+        } catch (ex) {
+          lastErr = ex;
+        }
+
+        if (!saved) {
+          const { error: upsertErr } = await supabase
+            .from('grades')
+            .upsert(rowsToUpsert, { onConflict: 'student_id,subject_id' });
+          if (!upsertErr) saved = true;
+          else throw new Error(lastErr?.message || upsertErr?.message || 'تعذر حفظ درجات الحضور');
+        }
+      }
+
+      // 2. Sync maxScore for attendance_score so header & student cards match immediately
+      const updatedMax = {
+        ...currentSubMaxScores,
+        attendance_score: maxScore
+      };
+      setGradeConfigs(prev => ({
+        ...prev,
+        maxScores: { ...prev.maxScores, [selectedSubject]: updatedMax }
+      }));
+      try {
+        const cleanExcluded = await saveSubjectGradeConfig(supabase, selectedSubject, {
+          maxScores: updatedMax
+        }, sessionToken);
+        const updatedSubs = subjects.map(s => s.id === selectedSubject ? { ...s, excluded_students: cleanExcluded } : s);
+        setSubjects(updatedSubs);
+        cacheManager.set('admin_subjects_base', updatedSubs);
+      } catch (cfgErr) {
+        console.warn('Notice saving attendance max score:', cfgErr);
+      }
+
+      // 3. Update local state and invalidate caches
+      setGrades(newGrades);
+      cacheManager.set('grades_' + selectedSubject, newGrades);
+      attCalcPreview.rows.forEach(({ stuId }) => {
+        cacheManager.invalidate('rep_' + stuId);
+        cacheManager.invalidate('student_data_' + stuId);
+      });
+
+      setShowAttCalcModal(false);
+      setMessage(`✅ تم حساب ورصد درجة الحضور تلقائياً لـ (${attCalcPreview.rows.length}) طالب من سجل الغياب (من ${maxScore} على ${attCalcTotalWeeks} أسابيع) — يمكنك تعديل أي طالب يدوياً في أي وقت!`);
+      setTimeout(() => setMessage(''), 6000);
+    } catch (err) {
+      console.error('Apply calculated attendance scores error:', err);
+      setMessage(`❌ حدث خطأ أثناء حفظ درجات الحضور المحسوبة: ${err.message || 'يرجى المحاولة مجدداً'}`);
+      setTimeout(() => setMessage(''), 5000);
+    } finally {
+      setAttCalcApplying(false);
+    }
+  };
+
   if (loading) {
     return <div style={{padding:'3rem',textAlign:'center',color:'var(--text-muted)'}}>جاري تحميل الدرجات التفصيلية...</div>;
   }
@@ -1692,6 +1976,28 @@ export default function GradesTab({ user }) {
                           title="تحديد درجة الحضور في هذه المادة"
                         />
                       </div>
+                      <button
+                        type="button"
+                        onClick={handleOpenAttCalcModal}
+                        style={{
+                          marginTop: '3px',
+                          padding: '3px 8px',
+                          borderRadius: '6px',
+                          border: '1px solid rgba(16, 185, 129, 0.45)',
+                          background: 'rgba(16, 185, 129, 0.12)',
+                          color: 'var(--success)',
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          whiteSpace: 'nowrap'
+                        }}
+                        title="حساب ورصد درجة الحضور تلقائياً من سجل الغياب الفعلي لكل طالب في هذه المادة"
+                      >
+                        <Calculator size={12} /> حساب من الغياب
+                      </button>
                     </div>
                   </th>
 
@@ -2621,6 +2927,271 @@ export default function GradesTab({ user }) {
                 <Eye size={17} /> {publishingColumn ? 'جاري الحفظ...' : `تأكيد (من ${publishConfirm.draftMax || 1}) وإظهارها للطلاب`}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: AUTOMATIC ATTENDANCE-TO-GRADE CALCULATOR */}
+      {showAttCalcModal && currentSub && (
+        <div
+          style={{
+            position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000, padding: 'clamp(0.8rem, 3vw, 1.5rem)'
+          }}
+          onClick={e => { if (e.target === e.currentTarget && !attCalcApplying) setShowAttCalcModal(false); }}
+        >
+          <div
+            className="panel fade-in"
+            style={{
+              maxWidth: '640px',
+              width: '100%',
+              maxHeight: '92vh',
+              overflowY: 'auto',
+              border: '1.5px solid rgba(16, 185, 129, 0.45)',
+              borderRadius: '16px',
+              padding: 'clamp(16px, 3vw, 24px)'
+            }}
+          >
+            {/* Header */}
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem',borderBottom:'1px solid var(--border)',paddingBottom:'0.8rem'}}>
+              <div style={{display:'flex',alignItems:'center',gap:'10px'}}>
+                <div style={{background:'rgba(16, 185, 129, 0.15)',color:'var(--success)',padding:'8px',borderRadius:'10px',display:'flex'}}>
+                  <Calculator size={20} />
+                </div>
+                <div>
+                  <h3 style={{margin:0,fontSize:'1.15rem',fontWeight:800,color:'var(--text-main)'}}>
+                    حساب درجة الحضور تلقائياً من سجل الغياب
+                  </h3>
+                  <div style={{fontSize:'0.8rem',color:'var(--text-muted)',marginTop:'2px'}}>
+                    مادة: <strong style={{color:'var(--primary-hover)'}}>{currentSub.name}</strong> (حساب حصري ودقيق لهذه المادة فقط)
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={attCalcApplying}
+                onClick={() => setShowAttCalcModal(false)}
+                style={{background:'none',border:'none',color:'var(--text-muted)',cursor:'pointer',padding:'4px'}}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {attCalcLoading ? (
+              <div style={{padding:'2.5rem',textAlign:'center',color:'var(--text-muted)',fontWeight:700}}>
+                ⏳ جاري جلب ومراجعة سجل الغياب الفعلي للمادة...
+              </div>
+            ) : (
+              <div style={{display:'flex',flexDirection:'column',gap:'1rem'}}>
+                {/* Scoring Policy Notice */}
+                <div style={{
+                  background:'rgba(16, 185, 129, 0.08)',
+                  border:'1px solid rgba(16, 185, 129, 0.3)',
+                  borderRadius:'10px',
+                  padding:'10px 12px',
+                  fontSize:'0.82rem',
+                  color:'var(--text-main)',
+                  lineHeight:1.6
+                }}>
+                  ✅ <strong>قاعدة الاحتساب المعتمدة:</strong> الحضور = <strong>1</strong> · التأخير = <strong>1</strong> · العذر = <strong>1</strong> · الغياب = <strong>0</strong>.
+                  <div style={{color:'var(--text-muted)',fontSize:'0.78rem',marginTop:'2px'}}>
+                    بعد التطبيق يمكنك تعديل درجة أي طالب يدوياً بحرية تامة.
+                  </div>
+                </div>
+
+                {/* Inputs Grid: Max Score + Total Weeks */}
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(220px, 1fr))',gap:'12px'}}>
+                  <div style={{background:'var(--bg)',border:'1px solid var(--border)',borderRadius:'10px',padding:'12px'}}>
+                    <label style={{display:'block',fontSize:'0.84rem',fontWeight:800,color:'var(--primary-hover)',marginBottom:'6px'}}>
+                      1. الدرجة العظمى للحضور (من كام):
+                    </label>
+                    <div style={{display:'flex',alignItems:'center',gap:'8px',flexWrap:'wrap'}}>
+                      <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        step="0.5"
+                        className="input-field"
+                        value={attCalcMaxScore}
+                        onChange={e => setAttCalcMaxScore(e.target.value)}
+                        style={{width:'80px',textAlign:'center',fontWeight:900,fontSize:'1.1rem',padding:'6px'}}
+                      />
+                      <div style={{display:'flex',gap:'4px'}}>
+                        {[5, 10, 15, 20].map(v => (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => setAttCalcMaxScore(v)}
+                            style={{
+                              padding:'5px 9px',borderRadius:'6px',fontSize:'0.78rem',fontWeight:800,cursor:'pointer',
+                              border: Number(attCalcMaxScore) === v ? '1.5px solid var(--primary)' : '1px solid var(--border)',
+                              background: Number(attCalcMaxScore) === v ? 'rgba(79, 70, 229, 0.2)' : 'transparent',
+                              color: Number(attCalcMaxScore) === v ? 'var(--primary-hover)' : 'var(--text-muted)'
+                            }}
+                          >
+                            {v}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{background:'var(--bg)',border:'1px solid var(--border)',borderRadius:'10px',padding:'12px'}}>
+                    <label style={{display:'block',fontSize:'0.84rem',fontWeight:800,color:'var(--success)',marginBottom:'6px'}}>
+                      2. عدد الأسابيع التي يُحسب على أساسها:
+                    </label>
+                    <div style={{display:'flex',alignItems:'center',gap:'8px',flexWrap:'wrap'}}>
+                      <input
+                        type="number"
+                        min="1"
+                        max="30"
+                        step="1"
+                        className="input-field"
+                        value={attCalcTotalWeeks}
+                        onChange={e => setAttCalcTotalWeeks(e.target.value)}
+                        style={{width:'80px',textAlign:'center',fontWeight:900,fontSize:'1.1rem',padding:'6px'}}
+                      />
+                      <div style={{fontSize:'0.76rem',color:'var(--text-muted)',lineHeight:1.4}}>
+                        الأسابيع المرصودة فعلياً: <strong style={{color:'var(--success)'}}>{attCalcPreview.detectedWeeksCount}</strong>
+                        {attCalcPreview.detectedWeeksCount > 0 && Number(attCalcTotalWeeks) !== attCalcPreview.detectedWeeksCount && (
+                          <button
+                            type="button"
+                            onClick={() => setAttCalcTotalWeeks(attCalcPreview.detectedWeeksCount)}
+                            style={{marginRight:'6px',background:'none',border:'none',color:'var(--primary-hover)',cursor:'pointer',textDecoration:'underline',fontWeight:700,fontSize:'0.74rem',padding:0}}
+                          >
+                            (استخدم {attCalcPreview.detectedWeeksCount})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Formula Summary Pill */}
+                <div style={{
+                  background:'rgba(79, 70, 229, 0.1)',
+                  border:'1px solid rgba(79, 70, 229, 0.3)',
+                  borderRadius:'10px',
+                  padding:'10px 14px',
+                  display:'flex',
+                  justifyContent:'space-between',
+                  alignItems:'center',
+                  flexWrap:'wrap',
+                  gap:'8px',
+                  fontSize:'0.86rem'
+                }}>
+                  <span>
+                    📐 <strong>قيمة السكشن / المحاضرة الواحدة:</strong>{' '}
+                    <strong style={{color:'var(--primary-hover)',fontSize:'1rem'}}>
+                      {Number(attCalcPreview.perSessionValue.toFixed(2))} درجة
+                    </strong>
+                  </span>
+                  <span style={{color:'var(--text-muted)',fontSize:'0.8rem'}}>
+                    (الحد الأقصى للدرجة: <strong>{attCalcMaxScore}</strong> من {attCalcTotalWeeks} أسابيع)
+                  </span>
+                </div>
+
+                {/* Source, Scope, and Rounding Options */}
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(175px, 1fr))',gap:'10px'}}>
+                  <div>
+                    <label style={{display:'block',fontSize:'0.78rem',fontWeight:700,color:'var(--text-muted)',marginBottom:'5px'}}>مصدر الغياب:</label>
+                    <select className="input-field" value={attCalcSource} onChange={e => setAttCalcSource(e.target.value)} style={{padding:'7px 10px',fontSize:'0.84rem',minHeight:'38px'}}>
+                      <option value="section">🏢 السكاشن فقط</option>
+                      <option value="lecture">🏛️ المحاضرات فقط</option>
+                      <option value="both">🏢+🏛️ السكاشن والمحاضرات معاً</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{display:'block',fontSize:'0.78rem',fontWeight:700,color:'var(--text-muted)',marginBottom:'5px'}}>نطاق التطبيق:</label>
+                    <select className="input-field" value={attCalcScope} onChange={e => setAttCalcScope(e.target.value)} style={{padding:'7px 10px',fontSize:'0.84rem',minHeight:'38px'}}>
+                      <option value="displayed">الطلاب المعروضون حالياً ({displayedEnrolledStudents.length} طالب)</option>
+                      <option value="all">جميع طلاب المادة ({enrolledStudents.length} طالب)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{display:'block',fontSize:'0.78rem',fontWeight:700,color:'var(--text-muted)',marginBottom:'5px'}}>تقريب الدرجة:</label>
+                    <select className="input-field" value={attCalcRounding} onChange={e => setAttCalcRounding(e.target.value)} style={{padding:'7px 10px',fontSize:'0.84rem',minHeight:'38px'}}>
+                      <option value="0.5">لأقرب نصف درجة (0.5)</option>
+                      <option value="0.25">لأقرب ربع درجة (0.25)</option>
+                      <option value="1">لأقرب رقم صحيح (1)</option>
+                      <option value="exact">بدون تقريب (دقيق)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Live Preview Table */}
+                <div>
+                  <div style={{fontSize:'0.82rem',fontWeight:800,color:'var(--text-muted)',marginBottom:'6px'}}>
+                    معاينة فورية للدرجات المحسوبة ({attCalcPreview.rows.length} طالب):
+                  </div>
+                  <div style={{background:'var(--bg)',border:'1px solid var(--border)',borderRadius:'8px',maxHeight:'220px',overflowY:'auto'}}>
+                    <table style={{width:'100%',borderCollapse:'collapse',fontSize:'0.8rem',textAlign:'right'}}>
+                      <thead>
+                        <tr style={{borderBottom:'1px solid var(--border)',background:'rgba(255,255,255,0.03)',position:'sticky',top:0}}>
+                          <th style={{padding:'8px 10px'}}>الرقم</th>
+                          <th style={{padding:'8px 10px'}}>اسم الطالب</th>
+                          <th style={{padding:'8px 8px',textAlign:'center'}}>الحضور</th>
+                          <th style={{padding:'8px 8px',textAlign:'center'}}>الغياب</th>
+                          <th style={{padding:'8px 10px',textAlign:'center',color:'var(--success)'}}>الدرجة المحسوبة</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {attCalcPreview.rows.slice(0, 30).map(row => (
+                          <tr key={row.stuId} style={{borderBottom:'1px solid rgba(255,255,255,0.04)'}}>
+                            <td style={{padding:'7px 10px',fontWeight:700,fontFamily:'monospace'}}>{row.stuId}</td>
+                            <td style={{padding:'7px 10px'}}>{row.student.name}</td>
+                            <td style={{padding:'7px 8px',textAlign:'center',color:'var(--success)',fontWeight:700}}>
+                              {row.creditedSessions}
+                              {(row.lateCount > 0 || row.excusedCount > 0) && (
+                                <span style={{fontSize:'0.7rem',color:'var(--text-muted)',display:'block'}}>
+                                  {row.lateCount > 0 ? `تأخير:${row.lateCount} ` : ''}{row.excusedCount > 0 ? `عذر:${row.excusedCount}` : ''}
+                                </span>
+                              )}
+                            </td>
+                            <td style={{padding:'7px 8px',textAlign:'center',color: row.absentCount > 0 ? 'var(--danger)' : 'var(--text-muted)',fontWeight:700}}>
+                              {row.absentCount}
+                            </td>
+                            <td style={{padding:'7px 10px',textAlign:'center',fontWeight:900,color:'var(--primary-hover)',fontSize:'0.88rem'}}>
+                              {row.finalScore} <span style={{fontSize:'0.72rem',color:'var(--text-muted)',fontWeight:600}}>/ {attCalcMaxScore}</span>
+                            </td>
+                          </tr>
+                        ))}
+                        {attCalcPreview.rows.length > 30 && (
+                          <tr>
+                            <td colSpan={5} style={{padding:'8px',textAlign:'center',color:'var(--text-muted)',fontSize:'0.76rem'}}>
+                              ... و {attCalcPreview.rows.length - 30} طالب آخرين سيتم حسابهم ورصدهم بنفس الدقة
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Actions */}
+                <div style={{display:'flex',justifyContent:'flex-end',gap:'10px',borderTop:'1px solid var(--border)',paddingTop:'1rem'}}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={attCalcApplying}
+                    onClick={() => setShowAttCalcModal(false)}
+                  >
+                    إلغاء
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={attCalcApplying || attCalcPreview.rows.length === 0}
+                    onClick={handleApplyCalculatedAttendanceScores}
+                    style={{background:'var(--success)',fontWeight:800,display:'inline-flex',alignItems:'center',gap:'8px'}}
+                  >
+                    <Check size={18} /> {attCalcApplying ? 'جاري الحساب والحفظ...' : `تطبيق وحفظ درجات الحضور (${attCalcPreview.rows.length} طالب)`}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
