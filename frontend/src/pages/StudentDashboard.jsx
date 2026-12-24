@@ -833,7 +833,7 @@ export default function StudentDashboard({ user, onLogout }) {
     .filter(col => (col.scope === 'global' || col.scope === selectedSubjectId) && currentSubVis[col.id] !== false)
     .forEach(col => {
       visibleTotal += (parseFloat(currentGrades[col.id]) || 0);
-      visibleMaxTotal += (currentSubMaxScores[col.id] || 0);
+      visibleMaxTotal += (parseFloat(currentSubMaxScores[col.id] ?? 5) || 5);
       hasAnyGradeVisible = true;
     });
 
@@ -1546,7 +1546,7 @@ export default function StudentDashboard({ user, onLogout }) {
                             key={col.id}
                             title={getColLabel(currentSubject.id, col.id, col.label)} 
                             score={currentGrades[col.id]} 
-                            maxScore={currentSubMaxScores[col.id]}
+                            maxScore={currentSubMaxScores[col.id] ?? 5}
                             accentColor="var(--primary-hover)"
                           />
                         ));

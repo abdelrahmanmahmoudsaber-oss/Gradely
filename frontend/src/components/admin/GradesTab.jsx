@@ -427,11 +427,23 @@ export default function GradesTab({ user }) {
         ...currentSubVis,
         [colKey]: true
       };
+      const updatedMax = {
+        ...currentSubMaxScores,
+        [colKey]: 5
+      };
 
       const cleanExcluded = await saveSubjectGradeConfig(supabase, selectedSubject, {
         customColumns: updatedCols,
-        visibility: updatedVis
+        visibility: updatedVis,
+        maxScores: updatedMax
       });
+
+      setGradeConfigs(prev => ({
+        ...prev,
+        visibility: { ...prev.visibility, [selectedSubject]: updatedVis },
+        maxScores: { ...prev.maxScores, [selectedSubject]: updatedMax },
+        customColumns: [...(prev.customColumns || []).filter(c => c.id !== colKey), newColObj]
+      }));
 
       const updatedSubs = subjects.map(s => s.id === selectedSubject ? { ...s, excluded_students: cleanExcluded } : s);
       setSubjects(updatedSubs);
