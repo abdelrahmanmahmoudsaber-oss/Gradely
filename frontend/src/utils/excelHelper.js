@@ -131,6 +131,28 @@ export async function parseExcelFile(file) {
 /**
  * Exports an array of row objects to a single-sheet .xlsx file.
  */
+/**
+ * Formats a value for ExcelJS so numeric values (IDs, grades, serial numbers, totals)
+ * are stored as real Excel Numbers instead of Text (no green triangle warning),
+ * while preserving leading-zero strings (e.g. phone numbers) and sanitizing formulas.
+ */
+function formatExcelCellValue(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number') {
+    return isNaN(val) ? '' : val;
+  }
+  const str = String(val).trim();
+  if (str === '') return '';
+  // Convert pure numeric strings (without leading zeros like "010...") to real Excel numbers
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (Number.isFinite(num) && Math.abs(num) <= Number.MAX_SAFE_INTEGER) {
+      return num;
+    }
+  }
+  return sanitizeCell(String(val));
+}
+
 export async function exportExcelFile(data, fileName) {
   if (!data || data.length === 0) return;
 
@@ -149,9 +171,7 @@ export async function exportExcelFile(data, fileName) {
   data.forEach(item => {
     const rowValues = {};
     colKeys.forEach(key => {
-      const val = item[key];
-      const strVal = val === null || val === undefined ? '' : String(val);
-      rowValues[key] = sanitizeCell(strVal);
+      rowValues[key] = formatExcelCellValue(item[key]);
     });
     worksheet.addRow(rowValues);
   });
@@ -733,6 +753,8 @@ export async function parseAttendanceExcelFile(file) {
     let sectionColIdx = null;
     let yearColIdx = null;
     let groupColIdx = null;
+    let singleWeekColIdx = null;
+    let singleStatusColIdx = null;
     const weekColMap = {};
 
     Object.keys(detectedColMap).forEach(colIdxStr => {
@@ -752,6 +774,10 @@ export async function parseAttendanceExcelFile(file) {
         yearColIdx = colNumber;
       } else if (lower === 'group' || lower.includes('الجروب') || lower.includes('المجموعة') || lower.includes('مجموعة')) {
         groupColIdx = colNumber;
+      } else if (lower === 'الأسبوع' || lower === 'اسبوع' || lower === 'أسبوع' || lower === 'week') {
+        singleWeekColIdx = colNumber;
+      } else if (lower === 'الحالة' || lower === 'الحاله' || lower === 'حالة الحضور' || lower === 'status' || lower === 'attendance') {
+        singleStatusColIdx = colNumber;
       } else {
         const match = header.match(/(\d+)/);
         if (match && (
@@ -799,6 +825,28 @@ export async function parseAttendanceExcelFile(file) {
       nameColIdx = idColIdx === 2 ? 3 : (idColIdx === 1 ? 2 : 1);
     }
 
+    const parseAttendanceStatusToken = (rawCellVal) => {
+      const strVal = cleanVal(rawCellVal).toLowerCase();
+      if (!strVal) return null;
+      if (strVal === '1' || strVal === '1.0' || strVal === 'حاضر' || strVal.includes('حاضر') || strVal === 'present' || strVal === 'p' || strVal === 'ح' || strVal === 'true' || strVal === 'yes' || strVal === '✓' || strVal === '✔') {
+        return 'present';
+      }
+      if (strVal === '0' || strVal === '0.0' || strVal === 'غائب' || strVal.includes('غائب') || strVal === 'absent' || strVal === 'a' || strVal === 'غ' || strVal === 'false' || strVal === 'no' || strVal === '✗' || strVal === '❌') {
+        return 'absent';
+      }
+      if (strVal === '2' || strVal === '2.0' || strVal === 'تأخير' || strVal.includes('تأخير') || strVal === 'late' || strVal === 'l' || strVal === 'ت') {
+        return 'late';
+      }
+      if (strVal === 'e' || strVal === 'عذر' || strVal.includes('عذر') || strVal === 'excused' || strVal === 'ع' || strVal === 'ex') {
+        return 'excused';
+      }
+      return null;
+    };
+
+    const fileNameWeekMatch = (file?.name || '').match(/week\s*(\d+)|w(\d+)/i);
+    const fallbackFileWeek = fileNameWeekMatch ? parseInt(fileNameWeekMatch[1] || fileNameWeekMatch[2], 10) : null;
+    const detectedWeeksSet = new Set(Object.values(weekColMap));
+
     const sheetRecords = [];
 
     worksheet.eachRow((row, rowNumber) => {
@@ -821,20 +869,28 @@ export async function parseAttendanceExcelFile(file) {
       Object.keys(weekColMap).forEach(colIdxStr => {
         const colNumber = parseInt(colIdxStr, 10);
         const weekNum = weekColMap[colNumber];
-        const cellVal = row.getCell(colNumber).value;
-
-        let strVal = cleanVal(cellVal).toLowerCase();
-
-        if (strVal === '1' || strVal === '1.0' || strVal === 'حاضر' || strVal === 'present' || strVal === 'p' || strVal === 'ح' || strVal === 'true' || strVal === 'yes' || strVal === '✓' || strVal === '✔') {
-          weekStatuses[weekNum] = 'present';
-        } else if (strVal === '0' || strVal === '0.0' || strVal === 'غائب' || strVal === 'absent' || strVal === 'a' || strVal === 'غ' || strVal === 'false' || strVal === 'no' || strVal === '✗' || strVal === '❌') {
-          weekStatuses[weekNum] = 'absent';
-        } else if (strVal === '2' || strVal === '2.0' || strVal === 'تأخير' || strVal === 'late' || strVal === 'l' || strVal === 'ت') {
-          weekStatuses[weekNum] = 'late';
-        } else if (strVal === 'e' || strVal === 'عذر' || strVal === 'excused' || strVal === 'ع' || strVal === 'ex') {
-          weekStatuses[weekNum] = 'excused';
+        const parsedSt = parseAttendanceStatusToken(row.getCell(colNumber).value);
+        if (parsedSt) {
+          weekStatuses[weekNum] = parsedSt;
         }
       });
+
+      // Support single-week exported Gradely format ("الأسبوع" + "الحالة" columns)
+      if (Object.keys(weekColMap).length === 0 && singleStatusColIdx) {
+        const parsedSt = parseAttendanceStatusToken(row.getCell(singleStatusColIdx).value);
+        let rowWeekNum = fallbackFileWeek || 1;
+        if (singleWeekColIdx) {
+          const wText = cleanVal(row.getCell(singleWeekColIdx).value);
+          const m = wText.match(/(\d+)/);
+          if (m) rowWeekNum = parseInt(m[1], 10);
+        }
+        if (rowWeekNum >= 1 && rowWeekNum <= 30) {
+          detectedWeeksSet.add(rowWeekNum);
+          if (parsedSt) {
+            weekStatuses[rowWeekNum] = parsedSt;
+          }
+        }
+      }
 
       sheetRecords.push({
         studentId,
@@ -853,7 +909,7 @@ export async function parseAttendanceExcelFile(file) {
         headerRow: headerRowIdx,
         idCol: idColIdx,
         nameCol: nameColIdx,
-        weeksDetected: Object.values(weekColMap).sort((a, b) => a - b),
+        weeksDetected: Array.from(detectedWeeksSet).sort((a, b) => a - b),
         records: sheetRecords
       });
     }
