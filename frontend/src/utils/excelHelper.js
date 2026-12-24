@@ -175,14 +175,14 @@ export function getExcelColLetter(colNum) {
 function populateStyledWorksheet(worksheet, data) {
   if (!data || data.length === 0) return;
 
-  worksheet.views = [{ rightToLeft: true, state: 'frozen', ySplit: 1 }];
+  worksheet.views = [{ rightToLeft: false, state: 'frozen', ySplit: 1 }];
 
   const colKeys = Object.keys(data[0]);
   const thinBorder = {
-    top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-    bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-    left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-    right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+    top: { style: 'thin', color: { argb: 'FF94A3B8' } },
+    bottom: { style: 'thin', color: { argb: 'FF94A3B8' } },
+    left: { style: 'thin', color: { argb: 'FF94A3B8' } },
+    right: { style: 'thin', color: { argb: 'FF94A3B8' } }
   };
   const headerBorder = {
     top: { style: 'thin', color: { argb: 'FF0F172A' } },
@@ -233,7 +233,7 @@ function populateStyledWorksheet(worksheet, data) {
     addedRow.height = 22;
 
     const isZebra = idx % 2 === 1;
-    const rowBgArgb = isZebra ? 'FFF1F5F9' : 'FFFFFFFF';
+    const rowBgArgb = isZebra ? 'FFDBEAFE' : 'FFFFFFFF';
 
     colKeys.forEach((key, cIdx) => {
       const cell = addedRow.getCell(cIdx + 1);
@@ -242,7 +242,7 @@ function populateStyledWorksheet(worksheet, data) {
       cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF0F172A' } };
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBgArgb } };
       cell.alignment = {
-        horizontal: isNameCol ? 'right' : 'center',
+        horizontal: isNameCol ? 'left' : 'center',
         vertical: 'middle'
       };
       cell.border = thinBorder;
