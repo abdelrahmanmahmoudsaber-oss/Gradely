@@ -49,7 +49,11 @@ export function parseGradeConfigs(subList) {
         try {
           const parsed = JSON.parse(item.replace('CONFIG_VIS_SUB:', ''));
           if (parsed && typeof parsed === 'object') {
-            const extracted = parsed[subId] || parsed;
+            let extracted = parsed[subId] || parsed;
+            // Self-heal any double-nested objects caused by legacy notify bug
+            while (extracted && typeof extracted === 'object' && extracted[subId] && typeof extracted[subId] === 'object') {
+              extracted = extracted[subId];
+            }
             subVis = { ...(subVis || DEFAULT_VISIBILITY), ...extracted };
           }
         } catch (_) {}
@@ -60,7 +64,11 @@ export function parseGradeConfigs(subList) {
         try {
           const parsed = JSON.parse(item.replace('CONFIG_MAX_SCORES:', ''));
           if (parsed && typeof parsed === 'object') {
-            const extracted = parsed[subId] || parsed;
+            let extracted = parsed[subId] || parsed;
+            // Self-heal any double-nested objects caused by legacy notify bug
+            while (extracted && typeof extracted === 'object' && extracted[subId] && typeof extracted[subId] === 'object') {
+              extracted = extracted[subId];
+            }
             subMax = { ...(subMax || DEFAULT_MAX_SCORES), ...extracted };
           }
         } catch (_) {}

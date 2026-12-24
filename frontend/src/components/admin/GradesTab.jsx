@@ -70,7 +70,7 @@ export default function GradesTab({ user }) {
   const [showNotifyModal, setShowNotifyModal] = useState(false);
   const [notifyTitle, setNotifyTitle] = useState('');
   const [notifyMsg, setNotifyMsg] = useState('');
-  const [notifyAutoMakeVisible, setNotifyAutoMakeVisible] = useState(true);
+  const [notifyAutoMakeVisible, setNotifyAutoMakeVisible] = useState(false);
   const [sendingNotification, setSendingNotification] = useState(false);
 
   // Helper to reliably retrieve current session token from all possible storage locations
@@ -1268,24 +1268,27 @@ export default function GradesTab({ user }) {
     try {
       setSendingNotification(true);
 
-      // 1. If instructor checked auto-make visible, ensure visibility is enabled
+      // 1. Only if instructor explicitly checked auto-make visible, cleanly update THIS subject's visibility
+      //    without ever corrupting maxScores or double-nesting the config object.
       if (notifyAutoMakeVisible) {
         const curVis = getSubjectVisibility(gradeConfigs.visibility, selectedSubject);
-        const updatedVis = {
-          ...gradeConfigs.visibility,
-          [selectedSubject]: {
-            ...curVis,
-            showQuiz1: true,
-            showQuiz2: true,
-            showProject: true,
-            showTotal: true
-          }
+        const singleSubVis = {
+          ...curVis,
+          showQuiz1: true,
+          showQuiz2: true,
+          showProject: true,
+          showTotal: true
         };
-        setGradeConfigs(prev => ({ ...prev, visibility: updatedVis }));
-        await saveSubjectGradeConfig(supabase, selectedSubject, {
-          visibility: updatedVis,
-          maxScores: gradeConfigs.maxScores
-        });
+        setGradeConfigs(prev => ({
+          ...prev,
+          visibility: { ...prev.visibility, [selectedSubject]: singleSubVis }
+        }));
+        const cleanExcluded = await saveSubjectGradeConfig(supabase, selectedSubject, {
+          visibility: singleSubVis
+        }, getSessionToken());
+        const updatedSubs = subjects.map(s => s.id === selectedSubject ? { ...s, excluded_students: cleanExcluded } : s);
+        setSubjects(updatedSubs);
+        cacheManager.set('admin_subjects_base', updatedSubs);
       }
 
       // 2. Insert notification record
