@@ -14,6 +14,7 @@ import {
   getSubjectVisibility,
   getSubjectMaxScores,
   isStudentGradeWithheld,
+  formatGradeNumber,
   DEFAULT_VISIBILITY,
   DEFAULT_MAX_SCORES
 } from '../utils/gradeConfigHelper';
@@ -47,8 +48,8 @@ const renderGradeDisplay = (val, maxScore) => {
 
   return (
     <span style={{display: 'inline-flex', alignItems: 'baseline', gap: '6px', direction: 'rtl'}}>
-      <span style={{fontWeight: 900}}>{numVal}</span>
-      {hasMax && <span style={{fontSize: '0.9rem', color: 'var(--text-muted)', fontWeight: 600}}>من {numMax}</span>}
+      <span style={{fontWeight: 900}}>{formatGradeNumber(numVal)}</span>
+      {hasMax && <span style={{fontSize: '0.9rem', color: 'var(--text-muted)', fontWeight: 600}}>من {formatGradeNumber(numMax)}</span>}
     </span>
   );
 };
@@ -97,11 +98,11 @@ function GradeScoreCard({ title, score, maxScore, accentColor = 'var(--primary-h
         <div>
           <div style={{display: 'flex', alignItems: 'baseline', gap: '8px', margin: '4px 0', direction: 'rtl'}}>
             <span style={{fontSize: '1.9rem', fontWeight: 900, color: accentColor, lineHeight: 1}}>
-              {numScore}
+              {formatGradeNumber(numScore)}
             </span>
             {hasMax && (
               <span style={{fontSize: '0.92rem', color: 'var(--text-muted)', fontWeight: 600}}>
-                من {numMax}
+                من {formatGradeNumber(numMax)}
               </span>
             )}
             {!hasMax && (
@@ -1572,11 +1573,11 @@ export default function StudentDashboard({ user, onLogout }) {
                         </div>
                         <div style={{display: 'flex', alignItems: 'baseline', gap: '8px', direction: 'rtl'}}>
                           <span style={{fontSize: '2rem', fontWeight: 900, color: 'var(--primary-hover)', lineHeight: 1}}>
-                            {visibleTotal}
+                            {formatGradeNumber(visibleTotal)}
                           </span>
                           {visibleMaxTotal > 0 && (
                             <span style={{fontSize: '1.1rem', color: 'var(--text-muted)', fontWeight: 700}}>
-                              من {visibleMaxTotal}
+                              من {formatGradeNumber(visibleMaxTotal)}
                             </span>
                           )}
                           <span style={{fontSize: '0.95rem', color: 'var(--text-muted)', fontWeight: 600}}>

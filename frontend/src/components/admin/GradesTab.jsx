@@ -14,6 +14,7 @@ import {
   isStudentGradeWithheld,
   getWithheldStudentsSet,
   toggleStudentGradeWithhold,
+  formatGradeNumber,
   DEFAULT_VISIBILITY, 
   DEFAULT_MAX_SCORES 
 } from '../../utils/gradeConfigHelper';
@@ -2175,7 +2176,7 @@ export default function GradesTab({ user }) {
                       </td>
                     ))}
                     <td style={{padding:'14px 16px',textAlign:'center',fontWeight:'bold',color:'var(--primary-hover)',fontSize:'1.1rem'}}>
-                      {total}
+                      {formatGradeNumber(total)}
                     </td>
                     <td style={{padding:'10px 12px',textAlign:'center'}}>
                       <button

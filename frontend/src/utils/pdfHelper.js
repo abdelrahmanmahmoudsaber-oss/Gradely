@@ -7,7 +7,7 @@
 import { getSectionInstructorName as resolveSectionTA } from './sectionHelper';
 import { getStudentLectureGroup as defaultGetStudentLectureGroup, resolveStudentSubSection } from './excelHelper';
 import { getSubjectWeekStatus } from './weekStatusHelper';
-import { isStudentGradeWithheld } from './gradeConfigHelper';
+import { isStudentGradeWithheld, formatGradeNumber } from './gradeConfigHelper';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import DOMPurify from 'dompurify';
@@ -192,10 +192,10 @@ export function printStudentReportPDF({ student, subjects, grades, attendance, o
             </thead>
             <tbody>
               <tr>
-                ${includeQuizzes ? `<td>${g.quiz_1 !== null && g.quiz_1 !== undefined ? g.quiz_1 : 'لم ترصد'}</td><td>${g.quiz_2 !== null && g.quiz_2 !== undefined ? g.quiz_2 : 'لم ترصد'}</td>` : ''}
-                ${includeProject ? `<td>${g.project !== null && g.project !== undefined ? g.project : 'لم ترصد'}</td>` : ''}
-                ${includeAttendanceScore ? `<td style="color: #059669; font-weight: bold;">${g.attendance_score !== null && g.attendance_score !== undefined ? g.attendance_score : 'لم ترصد'}</td>` : ''}
-                ${includeTotal ? `<td class="total-td">${(g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0)}</td>` : ''}
+                ${includeQuizzes ? `<td>${g.quiz_1 !== null && g.quiz_1 !== undefined ? formatGradeNumber(g.quiz_1) : 'لم ترصد'}</td><td>${g.quiz_2 !== null && g.quiz_2 !== undefined ? formatGradeNumber(g.quiz_2) : 'لم ترصد'}</td>` : ''}
+                ${includeProject ? `<td>${g.project !== null && g.project !== undefined ? formatGradeNumber(g.project) : 'لم ترصد'}</td>` : ''}
+                ${includeAttendanceScore ? `<td style="color: #059669; font-weight: bold;">${g.attendance_score !== null && g.attendance_score !== undefined ? formatGradeNumber(g.attendance_score) : 'لم ترصد'}</td>` : ''}
+                ${includeTotal ? `<td class="total-td">${formatGradeNumber((g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0))}</td>` : ''}
               </tr>
             </tbody>
           </table>

@@ -5,7 +5,7 @@ import { printStudentReportPDF } from '../../utils/pdfHelper';
 import { getSectionInstructorName as resolveSectionTA } from '../../utils/sectionHelper';
 import { getAdminBaseData, getBackupAttendanceAndGrades } from '../../utils/adminDataHelper';
 import { getSubjectWeekStatus } from '../../utils/weekStatusHelper';
-import { isStudentGradeWithheld } from '../../utils/gradeConfigHelper';
+import { isStudentGradeWithheld, formatGradeNumber } from '../../utils/gradeConfigHelper';
 import { 
   Search, Printer, Calendar, BookOpen, FileText, CheckCircle2, 
   XCircle, X, ChevronDown, ChevronUp, ChevronRight, ChevronLeft, 
@@ -533,7 +533,7 @@ export default function StudentReportTab({ user }) {
                         <div className="panel" style={{background:'rgba(79, 70, 229, 0.15)',border:'1px solid rgba(79, 70, 229, 0.35)',borderRadius:'10px',padding:'10px 6px',textAlign:'center'}}>
                           <div style={{fontSize:'clamp(0.75rem, 2.5vw, 0.85rem)',color:'var(--primary-hover)',fontWeight:700,marginBottom:'4px'}}>المجموع</div>
                           <div style={{fontWeight:800,fontSize:'clamp(1.2rem, 4vw, 1.45rem)',color:'var(--primary-hover)'}}>
-                            {(g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0)}
+                            {formatGradeNumber((g.quiz_1 || 0) + (g.quiz_2 || 0) + (g.project || 0) + (g.attendance_score || 0))}
                           </div>
                         </div>
 

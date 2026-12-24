@@ -259,6 +259,24 @@ export async function saveSubjectGradeConfig(supabase, subjectId, options = {}) 
 export const WITHHOLD_GRADE_PREFIX = 'WITHHOLD_GRADE:';
 
 /**
+ * Formats a grade or total score cleanly:
+ * - Removes IEEE-754 floating-point artifacts (e.g. 0.5 + 3.6 -> 4.1)
+ * - Truncates (WITHOUT rounding) to at most 2 decimal places (e.g. 4.1111111 -> 4.11, 4.119 -> 4.11)
+ * - Strips unnecessary trailing zeros (e.g. 5.00 -> 5, 4.50 -> 4.5)
+ */
+export function formatGradeNumber(val) {
+  if (val === null || val === undefined || val === '') return '';
+  const num = typeof val === 'number' ? val : parseFloat(val);
+  if (!Number.isFinite(num)) return '';
+  const clean = Number(num.toPrecision(12));
+  const str = String(clean);
+  if (!str.includes('.')) return str;
+  const [intPart, decPart] = str.split('.');
+  const truncatedDec = decPart.slice(0, 2).replace(/0+$/, '');
+  return truncatedDec ? `${intPart}.${truncatedDec}` : intPart;
+}
+
+/**
  * Returns a Set of normalized (lowercase, trimmed) student user_ids whose grades
  * are currently withheld ("تم حجب النتيجة") in the given subject.
  */
