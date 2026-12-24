@@ -1417,12 +1417,17 @@ export default function GradesTab({ user }) {
       const subjectRows = rows.filter(r => String(r.subject_id) === String(selectedSubject));
       setAttCalcRawRows(subjectRows);
 
-      // Auto-detect distinct recorded section weeks (ignoring special midterm/holiday weeks with no records)
+      // Auto-detect distinct recorded section weeks (scoped to displayed section if filtered)
+      const initialScope = selectedSection !== 'all' ? 'displayed' : 'all';
+      const initialTargetIds = new Set(
+        (initialScope === 'displayed' ? displayedEnrolledStudents : enrolledStudents).map(s => String(s.user_id).trim())
+      );
       const recordedSecWeeks = new Set();
       subjectRows.forEach(r => {
         const w = Number(r.week_number);
         const st = normalizeAttStatusForCalc(r.status);
-        if (w >= 1 && w <= 50 && st !== 'unrecorded') {
+        const stuId = String(r.student_id || '').trim();
+        if (w >= 1 && w <= 50 && st !== 'unrecorded' && initialTargetIds.has(stuId)) {
           recordedSecWeeks.add(w);
         }
       });
@@ -3145,8 +3150,8 @@ export default function GradesTab({ user }) {
                             <td style={{padding:'7px 8px',textAlign:'center',color:'var(--success)',fontWeight:700}}>
                               {row.creditedSessions}
                               {(row.lateCount > 0 || row.excusedCount > 0) && (
-                                <span style={{fontSize:'0.7rem',color:'var(--text-muted)',display:'block'}}>
-                                  {row.lateCount > 0 ? `تأخير:${row.lateCount} ` : ''}{row.excusedCount > 0 ? `عذر:${row.excusedCount}` : ''}
+                                <span style={{fontSize:'0.68rem',color:'var(--text-muted)',display:'block',fontWeight:600}}>
+                                  (منهم {row.lateCount > 0 ? `${row.lateCount} تأخير` : ''}{row.lateCount > 0 && row.excusedCount > 0 ? '، ' : ''}{row.excusedCount > 0 ? `${row.excusedCount} عذر` : ''})
                                 </span>
                               )}
                             </td>
