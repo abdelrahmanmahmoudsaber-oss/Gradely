@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '../../supabaseClient';
-import { exportExcelFile, parseAttendanceExcelFile, exportAttendanceTemplateExcel, getStudentLectureGroup, resolveStudentSubSection, matchSheetToSubject, normalizeSubjectNameForMatch, sortStudentsStandard } from '../../utils/excelHelper';
+import { exportExcelFile, getExcelColLetter, parseAttendanceExcelFile, exportAttendanceTemplateExcel, getStudentLectureGroup, resolveStudentSubSection, matchSheetToSubject, normalizeSubjectNameForMatch, sortStudentsStandard } from '../../utils/excelHelper';
 import { cacheManager, isSuperUser } from '../../utils/dataCache';
 import { 
   Download, Users, UserPlus, UserMinus, UserCheck, CheckSquare, 
@@ -1671,9 +1671,26 @@ export default function AttendanceTab({ user }) {
               }
             }
 
-            rowObj['إجمالي الحضور'] = presentCnt;
-            rowObj['إجمالي الغياب'] = absentCnt;
-            rowObj['نسبة الحضور'] = recordedCnt > 0 ? `${Math.round((presentCnt / recordedCnt) * 100)}%` : '—';
+            const excelRowNum = idx + 2; // Row 1 is header
+            const firstWeekCol = getExcelColLetter(6);
+            const lastWeekCol = getExcelColLetter(5 + totalWeeks);
+            const presentCol = getExcelColLetter(5 + totalWeeks + 1);
+            const absentCol = getExcelColLetter(5 + totalWeeks + 2);
+            const weekRange = `${firstWeekCol}${excelRowNum}:${lastWeekCol}${excelRowNum}`;
+
+            rowObj['إجمالي الحضور'] = {
+              formula: `COUNTIF(${weekRange},"*حاضر*")+COUNTIF(${weekRange},"*تأخير*")+COUNTIF(${weekRange},"*عذر*")+COUNTIF(${weekRange},1)`,
+              result: presentCnt
+            };
+            rowObj['إجمالي الغياب'] = {
+              formula: `COUNTIF(${weekRange},"*غائب*")+COUNTIF(${weekRange},0)`,
+              result: absentCnt
+            };
+            rowObj['نسبة الحضور'] = {
+              formula: `IF((${presentCol}${excelRowNum}+${absentCol}${excelRowNum})>0,${presentCol}${excelRowNum}/(${presentCol}${excelRowNum}+${absentCol}${excelRowNum}),0)`,
+              result: recordedCnt > 0 ? presentCnt / recordedCnt : 0,
+              numFmt: '0%'
+            };
             return rowObj;
           });
 

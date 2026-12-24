@@ -153,6 +153,17 @@ function formatExcelCellValue(val) {
   return sanitizeCell(String(val));
 }
 
+export function getExcelColLetter(colNum) {
+  let letter = '';
+  let n = colNum;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
+}
+
 export async function exportExcelFile(data, fileName) {
   if (!data || data.length === 0) return;
 
@@ -170,10 +181,21 @@ export async function exportExcelFile(data, fileName) {
 
   data.forEach(item => {
     const rowValues = {};
+    const numFmtByKey = {};
     colKeys.forEach(key => {
-      rowValues[key] = formatExcelCellValue(item[key]);
+      const raw = item[key];
+      if (raw && typeof raw === 'object' && typeof raw.formula === 'string') {
+        rowValues[key] = { formula: raw.formula, result: raw.result };
+        if (raw.numFmt) numFmtByKey[key] = raw.numFmt;
+      } else {
+        rowValues[key] = formatExcelCellValue(raw);
+      }
     });
-    worksheet.addRow(rowValues);
+    const addedRow = worksheet.addRow(rowValues);
+    Object.entries(numFmtByKey).forEach(([key, fmt]) => {
+      const cell = addedRow.getCell(key);
+      if (cell) cell.numFmt = fmt;
+    });
   });
 
   const buffer = await workbook.xlsx.writeBuffer();
